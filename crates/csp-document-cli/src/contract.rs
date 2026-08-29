@@ -61,7 +61,9 @@ struct ListLayersRequestWire {
     path: String,
     allowed_roots: Vec<String>,
     limits: RequestLimits,
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     cursor: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     limit: Option<usize>,
 }
 
@@ -74,6 +76,17 @@ struct GetThumbnailRequestWire {
     allowed_roots: Vec<String>,
     cache_dir: String,
     limits: RequestLimits,
+}
+
+/// optional field の null は Schema 上許可しない。未指定だけを None として扱う。
+fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = Option::<T>::deserialize(deserializer)?
+        .ok_or_else(|| de::Error::custom("null is not permitted"))?;
+    Ok(Some(value))
 }
 
 impl<'de> Deserialize<'de> for CliRequest {

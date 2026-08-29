@@ -222,6 +222,7 @@ fn rust_rejects_shared_invalid_request_contract_fixtures() {
         "request-invalid-list-layers-cache-field.json",
         "request-invalid-thumbnail-pagination-field.json",
         "request-invalid-additional-field.json",
+        "request-inspect-with-cursor-invalid.json",
         "request-invalid-lone-high-surrogate-path.json",
         "request-invalid-lone-low-surrogate-cursor.json",
     ] {
@@ -243,6 +244,31 @@ fn rust_rejects_shared_invalid_request_contract_fixtures() {
             request.validate_protocol().unwrap_err().code,
             "INVALID_REQUEST",
             "{fixture} must be rejected by the protocol string contract"
+        );
+    }
+}
+
+#[test]
+fn rust_rejects_null_for_optional_list_layers_fields() {
+    for field in ["cursor", "limit"] {
+        let mut request = serde_json::json!({
+            "schema_version": "1.0",
+            "operation": "list_layers",
+            "path": "__TEST_DOCUMENT__",
+            "allowed_roots": ["__TEST_ALLOWED_ROOT__"],
+            "limits": {
+                "max_file_bytes": 1024,
+                "timeout_ms": 10,
+                "max_output_bytes": 1024
+            }
+        });
+        request
+            .as_object_mut()
+            .expect("request object")
+            .insert(field.to_owned(), serde_json::Value::Null);
+        assert!(
+            serde_json::from_value::<CliRequest>(request).is_err(),
+            "{field}=null must be rejected by the closed request contract"
         );
     }
 }

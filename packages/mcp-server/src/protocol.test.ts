@@ -125,6 +125,7 @@ test("TypeScript は共有 negative fixture の不正 field と operation 取り
     "request-invalid-list-layers-cache-field.json",
     "request-invalid-thumbnail-pagination-field.json",
     "request-invalid-additional-field.json",
+    "request-inspect-with-cursor-invalid.json",
     "request-invalid-lone-high-surrogate-path.json",
     "request-invalid-lone-low-surrogate-cursor.json",
     "request-invalid-json-whitespace-path.json",
@@ -147,12 +148,17 @@ test("Ajv は共有 Schema の ASCII・日本語・astral 文字境界を TypeSc
   assertStringLengthBoundaries("Ajv", (request) => Boolean(validate(request)));
 });
 
-test("Ajv は共有 Unicode fixture を TypeScript と同じ受理集合で扱う", async () => {
+test("Ajv は共有 negative fixture を TypeScript と同じ受理集合で扱う", async () => {
   const schema = JSON.parse(
     await readFile(new URL("../../../contracts/csp-document-cli.schema.json", import.meta.url), "utf8"),
   ) as object;
   const validate = new Ajv2020({ strict: false }).compile(schema);
   for (const name of [
+    "request-invalid-inspect-cache-field.json",
+    "request-invalid-list-layers-cache-field.json",
+    "request-invalid-thumbnail-pagination-field.json",
+    "request-invalid-additional-field.json",
+    "request-inspect-with-cursor-invalid.json",
     "request-invalid-lone-high-surrogate-path.json",
     "request-invalid-lone-low-surrogate-cursor.json",
     "request-invalid-json-whitespace-path.json",
