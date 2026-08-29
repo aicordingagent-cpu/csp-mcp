@@ -1,0 +1,215 @@
+use crate::error::CspError;
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA_VERSION: &str = "1.0";
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_LAYER_LIMIT: usize = 100;
+pub const MAX_LAYER_LIMIT: usize = 500;
+pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Inspect,
+    ListLayers,
+    GetThumbnail,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RequestLimits {
+    pub max_file_bytes: u64,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CliRequest {
+    pub schema_version: String,
+    pub operation: Operation,
+    pub path: String,
+    pub allowed_roots: Vec<String>,
+    pub cache_dir: Option<String>,
+    pub limits: RequestLimits,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+impl CliRequest {
+    pub fn validate_protocol(&self) -> Result<(), CspError> {
+        if self.schema_version != SCHEMA_VERSION || self.path.trim().is_empty() {
+            return Err(CspError::invalid_request());
+        }
+        if self.allowed_roots.is_empty() {
+            return Err(CspError::allowed_root_required());
+        }
+        if self
+            .allowed_roots
+            .iter()
+            .any(|allowed_root| allowed_root.trim().is_empty())
+        {
+            return Err(CspError::invalid_allowed_root());
+        }
+        if !(1_024..=8 * 1024 * 1024 * 1024).contains(&self.limits.max_file_bytes)
+            || !(10..=60_000).contains(&self.limits.timeout_ms)
+            || !(1_024..=MAX_OUTPUT_BYTES).contains(&self.limits.max_output_bytes)
+        {
+            return Err(CspError::invalid_request());
+        }
+        if let Some(limit) = self.limit
+            && !(1..=MAX_LAYER_LIMIT).contains(&limit)
+        {
+            return Err(CspError::invalid_request());
+        }
+
+        match self.operation {
+            Operation::ListLayers => Ok(()),
+            Operation::GetThumbnail => {
+                if self
+                    .cache_dir
+                    .as_deref()
+                    .is_none_or(|cache_dir| cache_dir.trim().is_empty())
+                {
+                    return Err(CspError::cache_directory_required());
+                }
+                if self.cursor.is_some() || self.limit.is_some() {
+                    return Err(CspError::invalid_request());
+                }
+                Ok(())
+            }
+            Operation::Inspect => {
+                if self.cursor.is_some() || self.limit.is_some() {
+                    return Err(CspError::invalid_request());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn output_limit_or_default(&self) -> usize {
+        self.limits
+            .max_output_bytes
+            .clamp(1_024, DEFAULT_MAX_OUTPUT_BYTES.max(MAX_OUTPUT_BYTES))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InspectResult {
+    pub format: &'static str,
+    pub file_size_bytes: u64,
+    pub container_format_version: u64,
+    pub external_chunk_count: u64,
+    pub database_payload_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerKindValue {
+    pub raw: i64,
+    pub classification: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OpacityValue {
+    pub raw: i64,
+    pub normalized: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BlendModeValue {
+    pub raw: i64,
+    pub name: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerItem {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub canvas_id: String,
+    pub name: Option<String>,
+    pub depth: u32,
+    pub drawing_order: u64,
+    pub kind: LayerKindValue,
+    pub visible: bool,
+    pub opacity: OpacityValue,
+    pub blend_mode: BlendModeValue,
+    pub folder: bool,
+    pub children_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ThumbnailResult {
+    pub available: bool,
+    pub source: &'static str,
+    pub cache_key: Option<String>,
+    pub mime_type: Option<&'static str>,
+    pub bytes: Option<usize>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum ToolResult {
+    Inspect(InspectResult),
+    ListLayers {
+        items: Vec<LayerItem>,
+        next_cursor: Option<String>,
+    },
+    GetThumbnail(ThumbnailResult),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResponseError {
+    pub code: &'static str,
+    pub message: &'static str,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SuccessResponse {
+    pub schema_version: &'static str,
+    pub ok: bool,
+    pub result: ToolResult,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ErrorResponse {
+    pub schema_version: &'static str,
+    pub ok: bool,
+    pub error: ResponseError,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum CliResponse {
+    Success(SuccessResponse),
+    Error(ErrorResponse),
+}
+
+impl CliResponse {
+    pub fn success(result: ToolResult) -> Self {
+        Self::Success(SuccessResponse {
+            schema_version: SCHEMA_VERSION,
+            ok: true,
+            result,
+        })
+    }
+
+    pub fn error(error: CspError) -> Self {
+        Self::Error(ErrorResponse {
+            schema_version: SCHEMA_VERSION,
+            ok: false,
+            error: ResponseError {
+                code: error.code,
+                message: error.message,
+                retryable: error.retryable,
+            },
+        })
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Success(_))
+    }
+}

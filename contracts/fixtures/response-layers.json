@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "ok": true,
+  "result": {
+    "operation": "list_layers",
+    "items": [
+      {
+        "id": "synthetic-layer-1",
+        "parent_id": null,
+        "canvas_id": "synthetic-canvas-1",
+        "name": "Synthetic layer",
+        "depth": 0,
+        "drawing_order": 0,
+        "kind": { "raw": 1, "classification": "pixel" },
+        "visible": true,
+        "opacity": { "raw": 256, "normalized": 1.0 },
+        "blend_mode": { "raw": 0, "name": "normal" },
+        "folder": false,
+        "children_count": 0
+      }
+    ],
+    "next_cursor": "offset:1"
+  }
+}

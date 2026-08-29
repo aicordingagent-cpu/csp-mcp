@@ -1,0 +1,15 @@
+# 依存関係とビルド成果物
+node_modules/
+packages/*/dist/
+target/
+
+# 利用者の文書・派生キャッシュ・Human Test 証跡
+*.clip
+docs/evidence/
+csp-document-cache/
+
+# ローカル設定
+.env
+.env.*
+!.env.example
+.DS_Store

@@ -1,0 +1,7 @@
+# CSP document CLI 契約
+
+Rust CLI は stdin から schema version `1.0` の request JSON を 1 件だけ受け取り、stdout へ response JSON を 1 件だけ返す。通常ログとエラー識別子は stderr にのみ出し、失敗時も stdout には構造化 error response を出した後、非 0 で終了する。
+
+`fixtures/` は実 `.clip`、画像、利用者パス、実データ由来ハッシュを含まない相互運用サンプルである。`__TEST_*__` は各テストが一時領域へ差し替えるための予約文字列であり、実行可能なローカルパスではない。
+
+`list_layers` の `cursor` は `offset:<decimal>` の不透明ページ位置である。文書が呼出し間で変更された場合の一貫性は保証しないため、クライアントは必要に応じて先頭から再取得する。

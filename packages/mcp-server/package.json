@@ -1,0 +1,26 @@
+{
+  "name": "@aicordingagent/csp-document-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only stdio MCP server for CLIP STUDIO PAINT documents",
+  "type": "module",
+  "bin": {
+    "csp-document-mcp": "./dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.15.0 <26"
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "test": "npm run build && node --test dist/*.test.js",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "typescript": "5.8.3"
+  }
+}

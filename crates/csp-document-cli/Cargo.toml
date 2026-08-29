@@ -1,0 +1,19 @@
+[package]
+name = "csp-document-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Read-only JSON CLI adapter for CSP document inspection"
+license = "MIT"
+publish = false
+
+[dependencies]
+# write feature は明示的に有効化しない。sqlite は読み取り専用の文書モデル取得にだけ使用する。
+clipfile = { git = "https://github.com/aicordingagent-cpu/clipfile-rs", rev = "bd88467fa80e63ad48c6c713fbfb5a8a116d798a", default-features = false, features = ["sqlite"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.8"
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[lints]
+workspace = true

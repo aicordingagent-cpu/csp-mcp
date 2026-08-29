@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "ok": true,
+  "result": {
+    "operation": "inspect",
+    "format": "clip",
+    "file_size_bytes": 4096,
+    "container_format_version": 256,
+    "external_chunk_count": 2,
+    "database_payload_bytes": 1024
+  }
+}

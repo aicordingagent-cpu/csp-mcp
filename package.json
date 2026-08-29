@@ -1,0 +1,19 @@
+{
+  "name": "csp-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only MCP server for inspecting CLIP STUDIO PAINT documents",
+  "packageManager": "npm@11.12.1",
+  "engines": {
+    "node": ">=22.15.0 <26",
+    "npm": ">=11.11.0 <12"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @aicordingagent/csp-document-mcp",
+    "test": "npm run test --workspace @aicordingagent/csp-document-mcp",
+    "typecheck": "npm run typecheck --workspace @aicordingagent/csp-document-mcp"
+  }
+}

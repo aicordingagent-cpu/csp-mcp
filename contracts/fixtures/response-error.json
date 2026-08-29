@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.0",
+  "ok": false,
+  "error": {
+    "code": "PATH_OUTSIDE_ALLOWED_ROOT",
+    "message": "The document is outside the configured allowed roots.",
+    "retryable": false
+  }
+}

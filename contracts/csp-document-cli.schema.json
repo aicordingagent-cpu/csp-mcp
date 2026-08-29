@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aicordingagent.example/contracts/csp-document-cli-1.0.schema.json",
+  "title": "CSP document CLI protocol",
+  "description": "stdin に Request を 1 件、stdout に Response を 1 件だけ送る read-only protocol。成功結果は operation 別の closed schema。",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/successResponse" },
+    { "$ref": "#/$defs/errorResponse" }
+  ],
+  "$defs": {
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "required": ["max_file_bytes", "timeout_ms", "max_output_bytes"],
+      "properties": {
+        "max_file_bytes": { "type": "integer", "minimum": 1024 },
+        "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 60000 },
+        "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
+      }
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "operation", "path", "allowed_roots", "limits"],
+      "properties": {
+        "schema_version": { "const": "1.0" }, "operation": { "enum": ["inspect", "list_layers", "get_thumbnail"] },
+        "path": { "type": "string", "minLength": 1 },
+        "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+        "cache_dir": { "type": "string", "minLength": 1 }, "limits": { "$ref": "#/$defs/limits" },
+        "cursor": { "type": "string", "minLength": 1 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+      }
+    },
+    "successResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "ok", "result"],
+      "properties": { "schema_version": { "const": "1.0" }, "ok": { "const": true }, "result": { "$ref": "#/$defs/toolResult" } }
+    },
+    "toolResult": {
+      "oneOf": [
+        { "$ref": "#/$defs/inspectResult" }, { "$ref": "#/$defs/listLayersResult" },
+        { "$ref": "#/$defs/thumbnailAvailableResult" }, { "$ref": "#/$defs/thumbnailUnavailableResult" }
+      ]
+    },
+    "inspectResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operation", "format", "file_size_bytes", "container_format_version", "external_chunk_count", "database_payload_bytes"],
+      "properties": {
+        "operation": { "const": "inspect" }, "format": { "const": "clip" },
+        "file_size_bytes": { "type": "integer", "minimum": 0 }, "container_format_version": { "type": "integer", "minimum": 0 },
+        "external_chunk_count": { "type": "integer", "minimum": 0 }, "database_payload_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "listLayersResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operation", "items", "next_cursor"],
+      "properties": { "operation": { "const": "list_layers" }, "items": { "type": "array", "items": { "$ref": "#/$defs/layerItem" } }, "next_cursor": { "type": ["string", "null"] } }
+    },
+    "layerItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "parent_id", "canvas_id", "name", "depth", "drawing_order", "kind", "visible", "opacity", "blend_mode", "folder", "children_count"],
+      "properties": {
+        "id": { "type": "string" }, "parent_id": { "type": ["string", "null"] }, "canvas_id": { "type": "string" }, "name": { "type": ["string", "null"] },
+        "depth": { "type": "integer", "minimum": 0 }, "drawing_order": { "type": "integer", "minimum": 0 },
+        "kind": { "$ref": "#/$defs/layerKind" }, "visible": { "type": "boolean" }, "opacity": { "$ref": "#/$defs/opacity" },
+        "blend_mode": { "$ref": "#/$defs/blendMode" }, "folder": { "type": "boolean" }, "children_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "layerKind": { "type": "object", "additionalProperties": false, "required": ["raw", "classification"], "properties": { "raw": { "type": "integer" }, "classification": { "type": "string" } } },
+    "opacity": { "type": "object", "additionalProperties": false, "required": ["raw", "normalized"], "properties": { "raw": { "type": "integer" }, "normalized": { "type": "number" } } },
+    "blendMode": { "type": "object", "additionalProperties": false, "required": ["raw", "name"], "properties": { "raw": { "type": "integer" }, "name": { "type": ["string", "null"] } } },
+    "thumbnailAvailableResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height"],
+      "properties": {
+        "operation": { "const": "get_thumbnail" }, "available": { "const": true }, "source": { "const": "saved_canvas_preview" },
+        "cache_key": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "mime_type": { "const": "image/png" },
+        "bytes": { "type": "integer", "minimum": 0 }, "width": { "type": "integer", "minimum": 0 }, "height": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "thumbnailUnavailableResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height"],
+      "properties": {
+        "operation": { "const": "get_thumbnail" }, "available": { "const": false }, "source": { "const": "saved_canvas_preview" },
+        "cache_key": { "const": null }, "mime_type": { "const": null }, "bytes": { "const": null }, "width": { "const": null }, "height": { "const": null }
+      }
+    },
+    "errorResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "ok", "error"],
+      "properties": {
+        "schema_version": { "const": "1.0" }, "ok": { "const": false },
+        "error": { "type": "object", "additionalProperties": false, "required": ["code", "message", "retryable"], "properties": { "code": { "type": "string", "minLength": 1 }, "message": { "type": "string", "minLength": 1 }, "retryable": { "type": "boolean" } } }
+      }
+    }
+  }
+}
