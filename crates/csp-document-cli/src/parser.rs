@@ -200,8 +200,11 @@ fn flatten_layers_page(
     limit: usize,
 ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
     let offset = cursor.map_or(Ok(0), parse_cursor)?;
-    let roots = document
-        .canvases()
+    let canvases = document.canvases();
+    // Document は canvas / layer 行を既に検証済みモデルとして保持している。
+    // O(1) の件数検査で root 自体を含むモデル全体の上限を先に fail-close する。
+    ensure_model_layer_visit_budget(canvases.len(), document.layers().len())?;
+    let roots = canvases
         .iter()
         .map(|canvas| {
             let tree = document
@@ -213,8 +216,7 @@ fn flatten_layers_page(
                 parent_id: None,
                 depth: 0,
             })
-        })
-        .collect::<Result<Vec<_>, CspError>>()?;
+        });
 
     walk_preorder_page(
         roots,
@@ -271,6 +273,14 @@ fn flatten_layers_page(
     )
 }
 
+fn ensure_model_layer_visit_budget(canvas_roots: usize, layer_rows: usize) -> Result<(), CspError> {
+    canvas_roots
+        .checked_add(layer_rows)
+        .filter(|total| *total <= MAX_LAYER_VISITS)
+        .map(|_| ())
+        .ok_or_else(CspError::layer_limit_exceeded)
+}
+
 #[derive(Clone, Copy)]
 struct TraversalNode {
     canvas_id: i64,
@@ -290,7 +300,7 @@ enum TraversalWork {
 
 /// stack による preorder 走査。ページ末尾の次の 1 件だけを確認して next_cursor を確定する。
 fn walk_preorder_page<T>(
-    roots: Vec<TraversalNode>,
+    roots: impl IntoIterator<Item = Result<TraversalNode, CspError>>,
     offset: usize,
     limit: usize,
     mut visit: impl FnMut(&TraversalNode, u64) -> Result<T, CspError>,
@@ -299,15 +309,20 @@ fn walk_preorder_page<T>(
     if limit == 0 {
         return Err(CspError::invalid_request());
     }
-    let mut stack = roots
-        .into_iter()
-        .rev()
-        .map(TraversalWork::Node)
-        .collect::<Vec<_>>();
+    let mut roots = roots.into_iter();
+    let mut stack = Vec::new();
     let mut visited = 0_usize;
     let mut items = Vec::with_capacity(limit);
 
-    while let Some(work) = stack.pop() {
+    loop {
+        let work = match stack.pop() {
+            Some(work) => work,
+            None => match roots.next() {
+                Some(Ok(root)) => TraversalWork::Node(root),
+                Some(Err(error)) => return Err(error),
+                None => break,
+            },
+        };
         let node = match work {
             TraversalWork::Node(node) => node,
             TraversalWork::NextChild {
@@ -400,9 +415,10 @@ fn parse_cursor(cursor: &str) -> Result<usize, CspError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bit_zero_is_set, encode_thumbnail_payload, walk_preorder_page, TraversalNode,
-        MAX_LAYER_DEPTH, MAX_LAYER_VISITS,
+        bit_zero_is_set, encode_thumbnail_payload, ensure_model_layer_visit_budget,
+        walk_preorder_page, TraversalNode, MAX_LAYER_DEPTH, MAX_LAYER_VISITS,
     };
+    use std::cell::Cell;
 
     #[test]
     fn visibility_and_folder_use_bit_zero() {
@@ -416,7 +432,7 @@ mod tests {
     fn layer_page_stops_after_one_lookahead_without_materializing_a_deep_tree() {
         let total = 10_000_i64;
         let (page, next) = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            std::iter::once(Ok(TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 })),
             0,
             1,
             |node, _| Ok(node.layer_id),
@@ -432,7 +448,7 @@ mod tests {
     fn generated_deep_tree_is_rejected_without_recursive_stack_growth() {
         let total = i64::from(MAX_LAYER_DEPTH) + 2;
         let error = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            std::iter::once(Ok(TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 })),
             0,
             500,
             |node, _| Ok(node.layer_id),
@@ -445,7 +461,7 @@ mod tests {
     #[test]
     fn generated_wide_tree_is_rejected_at_the_layer_visit_limit() {
         let error = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            std::iter::once(Ok(TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 })),
             MAX_LAYER_VISITS,
             1,
             |node, _| Ok(node.layer_id),
@@ -457,6 +473,52 @@ mod tests {
         )
         .expect_err("wide tree must be bounded");
         assert_eq!(error.code, "LAYER_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn canvas_roots_count_against_the_model_wide_visit_budget() {
+        assert!(ensure_model_layer_visit_budget(25_000, 25_000).is_ok());
+
+        let error = ensure_model_layer_visit_budget(25_001, 25_000)
+            .expect_err("canvas roots and layer rows must share one total budget");
+        assert_eq!(error.code, "LAYER_LIMIT_EXCEEDED");
+
+        let error = ensure_model_layer_visit_budget(usize::MAX, 1)
+            .expect_err("counter overflow must fail closed");
+        assert_eq!(error.code, "LAYER_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn huge_canvas_root_stream_stops_after_one_page_and_one_lookahead() {
+        let total = MAX_LAYER_VISITS / 2;
+        ensure_model_layer_visit_budget(total, total).expect("model is within the hard cap");
+        let root_reads = Cell::new(0_usize);
+        let roots = std::iter::from_fn(|| {
+            let index = root_reads.get();
+            if index == total {
+                return None;
+            }
+            root_reads.set(index + 1);
+            Some(Ok(TraversalNode {
+                canvas_id: i64::try_from(index + 1).expect("canvas id fits i64"),
+                layer_id: i64::try_from(index).expect("layer id fits i64"),
+                parent_id: None,
+                depth: 0,
+            }))
+        });
+
+        let (page, next) = walk_preorder_page(
+            roots,
+            0,
+            1,
+            |node, _| Ok(node.layer_id),
+            |_node, _child_index| Ok(None),
+        )
+        .expect("first page");
+
+        assert_eq!(page, vec![0]);
+        assert_eq!(next.as_deref(), Some("offset:1"));
+        assert_eq!(root_reads.get(), 2, "the remaining canvas roots must not be scanned or retained");
     }
 
     #[test]

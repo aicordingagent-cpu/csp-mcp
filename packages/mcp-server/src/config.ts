@@ -56,6 +56,8 @@ function requireAbsolutePath(value: string | undefined, label: string): string {
   if (!value?.trim() || !path.isAbsolute(value)) {
     throw new Error(`A valid absolute ${label} is required.`);
   }
+  // macOS の /tmp と /var は Rust 側が root FD から固定 system alias の target FD を検証・保持する。
+  // ここで realpath 化すると、その capability 境界を Node 側へ戻してしまう。
   return path.normalize(value);
 }
 

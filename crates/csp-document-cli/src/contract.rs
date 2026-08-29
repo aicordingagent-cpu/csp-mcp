@@ -1,5 +1,5 @@
 use crate::error::CspError;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const SCHEMA_VERSION: &str = "1.0";
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -7,7 +7,11 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_LAYER_LIMIT: usize = 100;
 pub const MAX_LAYER_LIMIT: usize = 500;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
+/// JSON Schema の maxLength と揃える Unicode code point 上限。
+pub const MAX_PATH_CODE_POINTS: usize = 1_024;
 pub const MAX_PATH_BYTES: usize = 4 * 1024;
+/// JSON Schema の maxLength と揃える Unicode code point 上限。
+pub const MAX_CURSOR_CODE_POINTS: usize = 64;
 pub const MAX_CURSOR_BYTES: usize = 256;
 pub const MAX_ALLOWED_ROOTS: usize = 32;
 
@@ -27,8 +31,7 @@ pub struct RequestLimits {
     pub max_output_bytes: usize,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CliRequest {
     pub schema_version: String,
     pub operation: Operation,
@@ -40,11 +43,116 @@ pub struct CliRequest {
     pub limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectRequestWire {
+    schema_version: String,
+    operation: Operation,
+    path: String,
+    allowed_roots: Vec<String>,
+    limits: RequestLimits,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListLayersRequestWire {
+    schema_version: String,
+    operation: Operation,
+    path: String,
+    allowed_roots: Vec<String>,
+    limits: RequestLimits,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetThumbnailRequestWire {
+    schema_version: String,
+    operation: Operation,
+    path: String,
+    allowed_roots: Vec<String>,
+    cache_dir: String,
+    limits: RequestLimits,
+}
+
+impl<'de> Deserialize<'de> for CliRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let operation = value
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| de::Error::custom("operation is required"))?;
+
+        match operation.as_str() {
+            "inspect" => {
+                let request: InspectRequestWire = serde_json::from_value(value)
+                    .map_err(de::Error::custom)?;
+                if request.operation != Operation::Inspect {
+                    return Err(de::Error::custom("operation must be inspect"));
+                }
+                Ok(Self {
+                    schema_version: request.schema_version,
+                    operation: Operation::Inspect,
+                    path: request.path,
+                    allowed_roots: request.allowed_roots,
+                    cache_dir: None,
+                    limits: request.limits,
+                    cursor: None,
+                    limit: None,
+                })
+            }
+            "list_layers" => {
+                let request: ListLayersRequestWire = serde_json::from_value(value)
+                    .map_err(de::Error::custom)?;
+                if request.operation != Operation::ListLayers {
+                    return Err(de::Error::custom("operation must be list_layers"));
+                }
+                Ok(Self {
+                    schema_version: request.schema_version,
+                    operation: Operation::ListLayers,
+                    path: request.path,
+                    allowed_roots: request.allowed_roots,
+                    cache_dir: None,
+                    limits: request.limits,
+                    cursor: request.cursor,
+                    limit: request.limit,
+                })
+            }
+            "get_thumbnail" => {
+                let request: GetThumbnailRequestWire = serde_json::from_value(value)
+                    .map_err(de::Error::custom)?;
+                if request.operation != Operation::GetThumbnail {
+                    return Err(de::Error::custom("operation must be get_thumbnail"));
+                }
+                Ok(Self {
+                    schema_version: request.schema_version,
+                    operation: Operation::GetThumbnail,
+                    path: request.path,
+                    allowed_roots: request.allowed_roots,
+                    cache_dir: Some(request.cache_dir),
+                    limits: request.limits,
+                    cursor: None,
+                    limit: None,
+                })
+            }
+            _ => Err(de::Error::custom("operation is invalid")),
+        }
+    }
+}
+
 impl CliRequest {
     pub fn validate_protocol(&self) -> Result<(), CspError> {
         if self.schema_version != SCHEMA_VERSION
-            || self.path.trim().is_empty()
-            || self.path.len() > MAX_PATH_BYTES
+            || !is_bounded_protocol_string(
+                &self.path,
+                MAX_PATH_CODE_POINTS,
+                MAX_PATH_BYTES,
+            )
             || self.allowed_roots.len() > MAX_ALLOWED_ROOTS
         {
             return Err(CspError::invalid_request());
@@ -55,7 +163,13 @@ impl CliRequest {
         if self
             .allowed_roots
             .iter()
-            .any(|allowed_root| allowed_root.trim().is_empty() || allowed_root.len() > MAX_PATH_BYTES)
+            .any(|allowed_root| {
+                !is_bounded_protocol_string(
+                    allowed_root,
+                    MAX_PATH_CODE_POINTS,
+                    MAX_PATH_BYTES,
+                )
+            })
         {
             return Err(CspError::invalid_allowed_root());
         }
@@ -70,22 +184,35 @@ impl CliRequest {
         {
             return Err(CspError::invalid_request());
         }
-        if self.cursor.as_deref().is_some_and(|cursor| cursor.len() > MAX_CURSOR_BYTES)
+        if self.cursor.as_deref().is_some_and(|cursor| {
+            !is_bounded_protocol_string(cursor, MAX_CURSOR_CODE_POINTS, MAX_CURSOR_BYTES)
+        })
             || self
                 .cache_dir
                 .as_deref()
-                .is_some_and(|cache_dir| cache_dir.len() > MAX_PATH_BYTES)
+                .is_some_and(|cache_dir| {
+                    !is_bounded_protocol_string(
+                        cache_dir,
+                        MAX_PATH_CODE_POINTS,
+                        MAX_PATH_BYTES,
+                    )
+                })
         {
             return Err(CspError::invalid_request());
         }
 
         match self.operation {
-            Operation::ListLayers => Ok(()),
+            Operation::ListLayers => {
+                if self.cache_dir.is_some() {
+                    return Err(CspError::invalid_request());
+                }
+                Ok(())
+            }
             Operation::GetThumbnail => {
                 if self
                     .cache_dir
                     .as_deref()
-                    .is_none_or(|cache_dir| cache_dir.trim().is_empty())
+                    .is_none_or(is_json_whitespace_blank)
                 {
                     return Err(CspError::cache_directory_required());
                 }
@@ -95,7 +222,7 @@ impl CliRequest {
                 Ok(())
             }
             Operation::Inspect => {
-                if self.cursor.is_some() || self.limit.is_some() {
+                if self.cache_dir.is_some() || self.cursor.is_some() || self.limit.is_some() {
                     return Err(CspError::invalid_request());
                 }
                 Ok(())
@@ -108,6 +235,21 @@ impl CliRequest {
             .max_output_bytes
             .clamp(1_024, DEFAULT_MAX_OUTPUT_BYTES.max(MAX_OUTPUT_BYTES))
     }
+}
+
+/// JSON Schema の Unicode code point 上限と、OS 境界の UTF-8 byte 上限を両方確認する。
+fn is_bounded_protocol_string(value: &str, max_code_points: usize, max_bytes: usize) -> bool {
+    !is_json_whitespace_blank(value)
+        && value.chars().count() <= max_code_points
+        && value.len() <= max_bytes
+}
+
+/// Protocol 上の blank は JSON の ASCII whitespace だけとする。
+/// U+0085 と U+FEFF は blank ではないため、path としては後段の absolute 判定に進む。
+fn is_json_whitespace_blank(value: &str) -> bool {
+    value
+        .chars()
+        .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
 }
 
 #[derive(Clone, Debug, Serialize)]

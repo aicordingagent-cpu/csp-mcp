@@ -25,7 +25,7 @@ MCP サーバーはビルド後の Node entrypoint を `node` で起動し、Rus
 | 変数 | 意味 |
 | --- | --- |
 | `CSP_DOCUMENT_ALLOWED_ROOTS` | 読取りを許可する絶対パスの root。複数ある場合は OS の path delimiter で区切る。 |
-| `CSP_DOCUMENT_CACHE_DIR` | 文書ディレクトリの外に置く、保存済みサムネイル用 content-addressed cache。 |
+| `CSP_DOCUMENT_CACHE_DIR` | 文書ディレクトリの外に置く、保存済みサムネイル用 content-addressed cache。macOS の先頭 `/tmp`・`/var` は固定 system alias としてのみ受理する。 |
 | `CSP_DOCUMENT_CLI` | 任意。Rust CLI の実行可能名。既定は `csp-document-cli`。 |
 | `CSP_DOCUMENT_TIMEOUT_MS` | 任意。10〜60000 ミリ秒。既定は 10000。 |
 | `CSP_DOCUMENT_MAX_FILE_BYTES` | 任意。許容する原本サイズ。既定は 512 MiB。 |
@@ -73,6 +73,7 @@ Claude Code の設定例:
 - Rust dependency は managed fork `aicordingagent-cpu/clipfile-rs` の revision `bd88467fa80e63ad48c6c713fbfb5a8a116d798a` に固定しています。`default-features = false` と `sqlite` だけを有効化し、`write` feature は有効化しません。
 - レイヤーの `visible` と `folder` は、それぞれの raw flags の bit 0 で判定します。`drawing_order` は検証済みツリーの走査順であり、レンダリングを実行して得た z-index ではありません。
 - サムネイルは保存済み PNG preview を hash 名の cache にだけ抽出します。新規合成や再レンダリングは行わず、原本隣接には出力しません。Node.js は cache pathname を再 open せず、Rust CLI が検証済み preview bytes から返す上限付き base64 payload を PNG magic と content hash で照合して MCP image に変換します。cache や原本のローカル path は MCP response に含めません。
+- cache は `/` の directory capability から各 component を `O_NOFOLLOW` でたどり、最初の未存在 component の親 FD を保存まで保持します。macOS では先頭の `/tmp` と `/var` だけを root-owned かつ固定 target（`private/tmp`・`private/var`）の system alias と確認し、その target directory FD を保持して残りの component だけをたどります。これ以外の symlink component は拒否し、検証後に cache pathname を再走査しません。
 - 解析時に利用者文書の内容・パス・レイヤー名をログへ出力しません。クライアント利用側のデータ分類や保存先は、このリポジトリでは規定しません。
 
 詳細は [実装計画](docs/implementation-plan/issue-1-read-only-csp-document-mcp.md)、[セキュリティ方針](docs/implementation-plan/issue-1-security-policy.md)、[fork/upstream 方針](docs/implementation-plan/issue-1-oss-fork-upstream-policy.md) を参照してください。

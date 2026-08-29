@@ -1,17 +1,51 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { z } from "zod/v4";
 import { invokeCli } from "./cli.js";
 import type { ServerConfig } from "./config.js";
-import { createRequest, CliProtocolError, type Operation, type ThumbnailAvailableResult } from "./protocol.js";
+import {
+  createRequest,
+  CliProtocolError,
+  isProtocolCursorString,
+  isProtocolPathString,
+  JSON_NON_BLANK_PATTERN,
+  MAX_CURSOR_CODE_POINTS,
+  MAX_PATH_CODE_POINTS,
+  WELL_FORMED_UNICODE_PATTERN,
+  type Operation,
+  type ThumbnailAvailableResult,
+} from "./protocol.js";
 
 type ToolResponse = {
   content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
   isError?: boolean;
 };
 
-const MAX_DOCUMENT_PATH_CHARS = 4_096;
-const MAX_CURSOR_CHARS = 256;
+/**
+ * Zod の UTF-16 `.max()` は astral 文字を code point より多く数えるため使わない。
+ * 実行時は protocol.ts の helper、公開 JSON Schema は metadata で共有契約を表す。
+ */
+const protocolPathInputSchema = z.string()
+  .refine(isProtocolPathString, { message: "Path must satisfy the shared CSP protocol string contract." })
+  .meta({
+    minLength: 1,
+    maxLength: MAX_PATH_CODE_POINTS,
+    allOf: [
+      { pattern: JSON_NON_BLANK_PATTERN },
+      { pattern: WELL_FORMED_UNICODE_PATTERN },
+    ],
+  });
+
+const protocolCursorInputSchema = z.string()
+  .refine(isProtocolCursorString, { message: "Cursor must satisfy the shared CSP protocol string contract." })
+  .meta({
+    minLength: 1,
+    maxLength: MAX_CURSOR_CODE_POINTS,
+    allOf: [
+      { pattern: JSON_NON_BLANK_PATTERN },
+      { pattern: WELL_FORMED_UNICODE_PATTERN },
+    ],
+  });
 
 export function createServer(config: ServerConfig): McpServer {
   const server = new McpServer({
@@ -24,7 +58,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "CSP 文書を検査",
       description: "許可済み .clip 文書を read-only parser で検査します。原本は変更しません。",
-      inputSchema: { path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS) },
+      inputSchema: { path: protocolPathInputSchema },
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeTextTool("inspect", documentPath, config),
   );
@@ -34,8 +68,8 @@ export function createServer(config: ServerConfig): McpServer {
       title: "CSP レイヤーを一覧",
       description: "許可済み .clip 文書の検証済みレイヤーツリーをページ単位で返します。原本は変更しません。",
       inputSchema: {
-        path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS),
-        cursor: z.string().min(1).max(MAX_CURSOR_CHARS).optional(),
+        path: protocolPathInputSchema,
+        cursor: protocolCursorInputSchema.optional(),
         limit: z.number().int().min(1).max(500).optional(),
       },
     },
@@ -47,7 +81,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "保存済み CSP サムネイルを取得",
       description: "新規レンダリングを行わず、文書に保存済みの CanvasPreview だけを content-addressed cache 経由で返します。",
-      inputSchema: { path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS) },
+      inputSchema: { path: protocolPathInputSchema },
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeThumbnailTool(documentPath, config),
   );

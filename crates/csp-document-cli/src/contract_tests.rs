@@ -2,11 +2,11 @@ use crate::{
     contract::{
         BlendModeValue, CliRequest, CliResponse, InspectResult, LayerItem, LayerKindValue,
         OpacityValue, Operation, RequestLimits, ThumbnailResult, ToolResult, MAX_CURSOR_BYTES,
-        MAX_PATH_BYTES,
+        MAX_CURSOR_CODE_POINTS, MAX_PATH_BYTES, MAX_PATH_CODE_POINTS,
     },
     error::CspError,
     parser::{execute_request, response_within_output_limit, ClipfileAdapter, ParserAdapter},
-    safety::ValidatedInput,
+    safety::{validate_input, ValidatedInput},
 };
 use std::{
     fs,
@@ -154,7 +154,10 @@ fn synthetic_layer(id: &str) -> LayerItem {
 
 fn temporary_directory(name: &str) -> PathBuf {
     let number = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
+    // 実行環境の /tmp や /var が symlink の場合も、cache path の NOFOLLOW 試験用には
+    // runtime canonical path を使う。ローカル絶対パスを fixture や契約には保存しない。
+    let temporary_root = fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory");
+    let path = temporary_root.join(format!(
         "csp-document-cli-contract-{name}-{}-{number}",
         process::id()
     ));
@@ -174,7 +177,8 @@ fn synthetic_request(operation: Operation) -> (CliRequest, PathBuf, PathBuf) {
         operation,
         path: document.to_string_lossy().into_owned(),
         allowed_roots: vec![allowed_root.to_string_lossy().into_owned()],
-        cache_dir: Some(cache_root.to_string_lossy().into_owned()),
+        cache_dir: (operation == Operation::GetThumbnail)
+            .then(|| cache_root.to_string_lossy().into_owned()),
         limits: RequestLimits {
             max_file_bytes: 1_048_576,
             timeout_ms: 1_000,
@@ -196,11 +200,50 @@ fn error_code(response: &CliResponse) -> Option<&'static str> {
 #[test]
 fn rust_accepts_shared_request_contract_fixtures() {
     let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for fixture in ["request-inspect.json", "request-list-layers.json"] {
+    for fixture in [
+        "request-inspect.json",
+        "request-list-layers.json",
+        "request-get-thumbnail.json",
+        "request-valid-u0085-path.json",
+        "request-valid-ufeff-cursor.json",
+    ] {
         let text = fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
             .expect("fixture");
         let request: CliRequest = serde_json::from_str(&text).expect("request contract");
         request.validate_protocol().expect("valid request shape");
+    }
+}
+
+#[test]
+fn rust_rejects_shared_invalid_request_contract_fixtures() {
+    let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for fixture in [
+        "request-invalid-inspect-cache-field.json",
+        "request-invalid-list-layers-cache-field.json",
+        "request-invalid-thumbnail-pagination-field.json",
+        "request-invalid-additional-field.json",
+        "request-invalid-lone-high-surrogate-path.json",
+        "request-invalid-lone-low-surrogate-cursor.json",
+    ] {
+        let text = fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
+            .expect("fixture");
+        assert!(
+            serde_json::from_str::<CliRequest>(&text).is_err(),
+            "{fixture} must be rejected by the operation-specific request contract"
+        );
+    }
+    for fixture in [
+        "request-invalid-json-whitespace-path.json",
+        "request-invalid-json-whitespace-cursor.json",
+    ] {
+        let text = fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
+            .expect("fixture");
+        let request: CliRequest = serde_json::from_str(&text).expect("semantic invalid request");
+        assert_eq!(
+            request.validate_protocol().unwrap_err().code,
+            "INVALID_REQUEST",
+            "{fixture} must be rejected by the protocol string contract"
+        );
     }
 }
 
@@ -235,7 +278,31 @@ fn rust_accepts_shared_response_contract_fixtures() {
             assert!(value["result"]["mime_type"].is_null());
             assert!(value["result"]["data_base64"].is_null());
         }
+        if fixture == "response-error.json" {
+            for field in ["code", "message"] {
+                let text = value["error"][field]
+                    .as_str()
+                    .expect("error contract string");
+                assert!(!text.is_empty(), "error {field} must be non-empty");
+                assert!(std::str::from_utf8(text.as_bytes()).is_ok(), "error {field} must be UTF-8");
+            }
+        }
     }
+}
+
+#[test]
+fn rust_error_factory_rejects_empty_response_contract_strings() {
+    assert!(std::panic::catch_unwind(|| CspError::new("", "A message.", false)).is_err());
+    assert!(std::panic::catch_unwind(|| CspError::new("A_CODE", "", false)).is_err());
+
+    let response = CliResponse::error(CspError::new("A_CODE", "A message.", false));
+    let CliResponse::Error(error) = response else {
+        panic!("error factory must produce an error response");
+    };
+    assert!(!error.error.code.is_empty());
+    assert!(!error.error.message.is_empty());
+    assert!(std::str::from_utf8(error.error.code.as_bytes()).is_ok());
+    assert!(std::str::from_utf8(error.error.message.as_bytes()).is_ok());
 }
 
 #[test]
@@ -364,14 +431,106 @@ fn oversized_success_response_becomes_a_structured_error() {
 }
 
 #[test]
-fn path_and_cursor_lengths_are_bounded_before_filesystem_access() {
-    let (mut path_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
-    path_request.path = "x".repeat(MAX_PATH_BYTES + 1);
-    assert_eq!(path_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+fn protocol_string_lengths_use_unicode_code_points_and_utf8_bytes_before_filesystem_access() {
+    for (name, unit, utf8_bytes_per_code_point) in [
+        ("ASCII", "a", 1_usize),
+        ("日本語", "あ", 3_usize),
+        ("astral", "😀", 4_usize),
+    ] {
+        let accepted_path = unit.repeat(MAX_PATH_CODE_POINTS);
+        let rejected_path = unit.repeat(MAX_PATH_CODE_POINTS + 1);
+        assert_eq!(accepted_path.chars().count(), MAX_PATH_CODE_POINTS, "{name} path code points");
+        assert_eq!(
+            accepted_path.len(),
+            MAX_PATH_CODE_POINTS * utf8_bytes_per_code_point,
+            "{name} path UTF-8 bytes"
+        );
+        assert!(accepted_path.len() <= MAX_PATH_BYTES, "{name} path must fit the byte cap");
 
-    let (mut cursor_request, _document, _cache_root) = synthetic_request(Operation::ListLayers);
-    cursor_request.cursor = Some("x".repeat(MAX_CURSOR_BYTES + 1));
-    assert_eq!(cursor_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+        let (mut path_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+        path_request.path = accepted_path.clone();
+        assert!(path_request.validate_protocol().is_ok(), "{name} path at the boundary");
+        path_request.path = rejected_path.clone();
+        assert_eq!(path_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+
+        let (mut allowed_root_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+        allowed_root_request.allowed_roots = vec![accepted_path.clone()];
+        assert!(
+            allowed_root_request.validate_protocol().is_ok(),
+            "{name} allowed root at the boundary"
+        );
+        allowed_root_request.allowed_roots = vec![rejected_path.clone()];
+        assert_eq!(
+            allowed_root_request.validate_protocol().unwrap_err().code,
+            "INVALID_ALLOWED_ROOT"
+        );
+
+        let (mut cache_request, _document, _cache_root) = synthetic_request(Operation::GetThumbnail);
+        cache_request.cache_dir = Some(accepted_path.clone());
+        assert!(cache_request.validate_protocol().is_ok(), "{name} cache directory at the boundary");
+        cache_request.cache_dir = Some(rejected_path);
+        assert_eq!(cache_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+
+        let accepted_cursor = unit.repeat(MAX_CURSOR_CODE_POINTS);
+        let rejected_cursor = unit.repeat(MAX_CURSOR_CODE_POINTS + 1);
+        assert_eq!(
+            accepted_cursor.chars().count(),
+            MAX_CURSOR_CODE_POINTS,
+            "{name} cursor code points"
+        );
+        assert_eq!(
+            accepted_cursor.len(),
+            MAX_CURSOR_CODE_POINTS * utf8_bytes_per_code_point,
+            "{name} cursor UTF-8 bytes"
+        );
+        assert!(accepted_cursor.len() <= MAX_CURSOR_BYTES, "{name} cursor must fit the byte cap");
+
+        let (mut cursor_request, _document, _cache_root) = synthetic_request(Operation::ListLayers);
+        cursor_request.cursor = Some(accepted_cursor);
+        assert!(cursor_request.validate_protocol().is_ok(), "{name} cursor at the boundary");
+        cursor_request.cursor = Some(rejected_cursor);
+        assert_eq!(cursor_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+    }
+}
+
+#[test]
+fn protocol_blank_uses_only_json_ascii_whitespace_for_every_bounded_string_field() {
+    for (name, value, accepted) in [
+        ("JSON whitespace", " \t\r\n", false),
+        ("U+0085", "\u{0085}", true),
+        ("U+FEFF", "\u{FEFF}", true),
+    ] {
+        let (mut path_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+        path_request.path = value.to_owned();
+        assert_eq!(path_request.validate_protocol().is_ok(), accepted, "{name} path");
+
+        let (mut root_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+        root_request.allowed_roots = vec![value.to_owned()];
+        assert_eq!(root_request.validate_protocol().is_ok(), accepted, "{name} allowed root");
+
+        let (mut cache_request, _document, _cache_root) = synthetic_request(Operation::GetThumbnail);
+        cache_request.cache_dir = Some(value.to_owned());
+        assert_eq!(cache_request.validate_protocol().is_ok(), accepted, "{name} cache directory");
+
+        let (mut cursor_request, _document, _cache_root) = synthetic_request(Operation::ListLayers);
+        cursor_request.cursor = Some(value.to_owned());
+        assert_eq!(cursor_request.validate_protocol().is_ok(), accepted, "{name} cursor");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_json_whitespace_paths_reach_the_same_absolute_path_rejection_stage() {
+    for (name, value) in [("U+0085", "\u{0085}"), ("U+FEFF", "\u{FEFF}")] {
+        let (mut request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+        request.path = value.to_owned();
+        assert!(request.validate_protocol().is_ok(), "{name} is nonblank at protocol validation");
+        assert_eq!(
+            validate_input(&request).unwrap_err().code,
+            "PATH_MUST_BE_ABSOLUTE",
+            "{name} must be rejected only by the shared absolute-path stage"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -1,19 +1,44 @@
 import type { ServerConfig } from "./config.js";
 
 export const SCHEMA_VERSION = "1.0" as const;
+/** JSON Schema の maxLength と揃える Unicode code point 上限。 */
+export const MAX_PATH_CODE_POINTS = 1_024;
+export const MAX_PATH_BYTES = 4 * 1024;
+/** JSON Schema の maxLength と揃える Unicode code point 上限。 */
+export const MAX_CURSOR_CODE_POINTS = 64;
+export const MAX_CURSOR_BYTES = 256;
+/** JSON Schema と MCP 公開 Schema が共有する、JSON whitespace 以外を要求する pattern。 */
+export const JSON_NON_BLANK_PATTERN = "[^ \\t\\r\\n]";
+/** lone surrogate を受理しない Unicode scalar sequence の JSON Schema pattern。 */
+export const WELL_FORMED_UNICODE_PATTERN = "^(?:[^\\uD800-\\uDFFF]|[\\uD800-\\uDBFF][\\uDC00-\\uDFFF])*$";
+const utf8Encoder = new TextEncoder();
 
 export type Operation = "inspect" | "list_layers" | "get_thumbnail";
 
-export interface CliRequest {
+interface CliRequestBase {
   schema_version: typeof SCHEMA_VERSION;
-  operation: Operation;
   path: string;
   allowed_roots: string[];
-  cache_dir?: string;
   limits: { max_file_bytes: number; timeout_ms: number; max_output_bytes: number };
+}
+
+export interface InspectRequest extends CliRequestBase {
+  operation: "inspect";
+}
+
+export interface ListLayersRequest extends CliRequestBase {
+  operation: "list_layers";
   cursor?: string;
   limit?: number;
 }
+
+export interface GetThumbnailRequest extends CliRequestBase {
+  operation: "get_thumbnail";
+  cache_dir: string;
+}
+
+/** operation ごとに許可 field を閉じた CLI request 契約。 */
+export type CliRequest = InspectRequest | ListLayersRequest | GetThumbnailRequest;
 
 export interface CliError { code: string; message: string; retryable: boolean }
 
@@ -93,14 +118,37 @@ export interface CliErrorResponse {
 export type CliResponse = CliSuccessResponse | CliErrorResponse;
 
 export function createRequest(
+  operation: "inspect",
+  documentPath: string,
+  config: ServerConfig,
+  options?: { cursor?: string; limit?: number },
+): InspectRequest;
+export function createRequest(
+  operation: "list_layers",
+  documentPath: string,
+  config: ServerConfig,
+  options?: { cursor?: string; limit?: number },
+): ListLayersRequest;
+export function createRequest(
+  operation: "get_thumbnail",
+  documentPath: string,
+  config: ServerConfig,
+  options?: { cursor?: string; limit?: number },
+): GetThumbnailRequest;
+export function createRequest(
+  operation: Exclude<Operation, "get_thumbnail">,
+  documentPath: string,
+  config: ServerConfig,
+  options?: { cursor?: string; limit?: number },
+): InspectRequest | ListLayersRequest;
+export function createRequest(
   operation: Operation,
   documentPath: string,
   config: ServerConfig,
   options: { cursor?: string; limit?: number } = {},
 ): CliRequest {
-  const request: CliRequest = {
+  const request: CliRequestBase = {
     schema_version: SCHEMA_VERSION,
-    operation,
     path: documentPath,
     allowed_roots: config.allowedRoots,
     limits: {
@@ -109,12 +157,33 @@ export function createRequest(
       max_output_bytes: config.maxOutputBytes,
     },
   };
-  if (operation === "get_thumbnail") request.cache_dir = config.cacheDir;
-  if (operation === "list_layers") {
-    if (options.cursor !== undefined) request.cursor = options.cursor;
-    if (options.limit !== undefined) request.limit = options.limit;
+  if (operation === "inspect") return { ...request, operation };
+  if (operation === "get_thumbnail") return { ...request, operation, cache_dir: config.cacheDir };
+
+  const listRequest: ListLayersRequest = { ...request, operation };
+  if (options.cursor !== undefined) listRequest.cursor = options.cursor;
+  if (options.limit !== undefined) listRequest.limit = options.limit;
+  return listRequest;
+}
+
+/** Rust 側と同じ operation 別 closed request 契約を TypeScript 側でも検証する。 */
+export function isCliRequest(value: unknown): value is CliRequest {
+  if (!isRecord(value) || !isRequestBase(value)) return false;
+  const commonKeys = ["schema_version", "operation", "path", "allowed_roots", "limits"];
+  switch (value.operation) {
+    case "inspect":
+      return hasExactKeys(value, commonKeys);
+    case "list_layers":
+      return (
+        hasOnlyKeys(value, [...commonKeys, "cursor", "limit"]) &&
+        (!Object.hasOwn(value, "cursor") || isProtocolCursorString(value.cursor)) &&
+        (!Object.hasOwn(value, "limit") || isBoundedInteger(value.limit, 1, 500))
+      );
+    case "get_thumbnail":
+      return hasExactKeys(value, [...commonKeys, "cache_dir"]) && isProtocolPathString(value.cache_dir);
+    default:
+      return false;
   }
-  return request;
 }
 
 /** CLI の成功 result は operation ごとの closed schema としてのみ受理する。 */
@@ -149,8 +218,8 @@ function isCliResponse(value: unknown): value is CliResponse {
     hasExactKeys(value, ["schema_version", "ok", "error"]) &&
     isRecord(value.error) &&
     hasExactKeys(value.error, ["code", "message", "retryable"]) &&
-    typeof value.error.code === "string" &&
-    typeof value.error.message === "string" &&
+    isProtocolErrorString(value.error.code) &&
+    isProtocolErrorString(value.error.message) &&
     typeof value.error.retryable === "boolean"
   );
 }
@@ -223,12 +292,79 @@ function isCanonicalBase64(value: unknown, expectedBytes: number): value is stri
   return decoded.length === expectedBytes && decoded.toString("base64") === value;
 }
 
+function isRequestBase(value: Record<string, unknown>): boolean {
+  return (
+    value.schema_version === SCHEMA_VERSION &&
+    isProtocolPathString(value.path) &&
+    Array.isArray(value.allowed_roots) &&
+    value.allowed_roots.length >= 1 &&
+    value.allowed_roots.length <= 32 &&
+    value.allowed_roots.every(isProtocolPathString) &&
+    isRecord(value.limits) &&
+    hasExactKeys(value.limits, ["max_file_bytes", "timeout_ms", "max_output_bytes"]) &&
+    isBoundedInteger(value.limits.max_file_bytes, 1024, 8 * 1024 * 1024 * 1024) &&
+    isBoundedInteger(value.limits.timeout_ms, 10, 60_000) &&
+    isBoundedInteger(value.limits.max_output_bytes, 1024, 16 * 1024 * 1024)
+  );
+}
+
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
   const actual = Object.keys(value);
   return actual.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
+function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
 function isInteger(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value); }
 function isNonNegativeInteger(value: unknown): value is number { return isInteger(value) && value >= 0; }
+function isBoundedInteger(value: unknown, minimum: number, maximum: number): value is number {
+  return isInteger(value) && value >= minimum && value <= maximum;
+}
+/** path / allowed_root / cache_dir に共通の protocol 文字列境界。 */
+export function isProtocolPathString(value: unknown): value is string {
+  return isBoundedString(value, MAX_PATH_CODE_POINTS, MAX_PATH_BYTES);
+}
+/** cursor に共通の protocol 文字列境界。 */
+export function isProtocolCursorString(value: unknown): value is string {
+  return isBoundedString(value, MAX_CURSOR_CODE_POINTS, MAX_CURSOR_BYTES);
+}
+function isBoundedString(
+  value: unknown,
+  maximumCodePoints: number,
+  maximumBytes: number,
+): value is string {
+  return (
+    typeof value === "string" &&
+    isWellFormedUnicode(value) &&
+    !isJsonWhitespaceBlank(value) &&
+    Array.from(value).length <= maximumCodePoints &&
+    utf8Encoder.encode(value).byteLength <= maximumBytes
+  );
+}
+/** error code/message は Schema の minLength と Unicode scalar value 制約だけを共有する。 */
+function isProtocolErrorString(value: unknown): value is string {
+  return typeof value === "string" && Array.from(value).length >= 1 && isWellFormedUnicode(value);
+}
+/** Protocol 上の blank は JSON の ASCII whitespace だけとする。 */
+export function isJsonWhitespaceBlank(value: string): boolean {
+  return Array.from(value).every((character) => (
+    character === " " || character === "\t" || character === "\r" || character === "\n"
+  ));
+}
+function isWellFormedUnicode(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
 function isFiniteNumber(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value); }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }

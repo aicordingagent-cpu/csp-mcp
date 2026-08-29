@@ -13,20 +13,65 @@
       "type": "object", "additionalProperties": false,
       "required": ["max_file_bytes", "timeout_ms", "max_output_bytes"],
       "properties": {
-        "max_file_bytes": { "type": "integer", "minimum": 1024 },
+        "max_file_bytes": { "type": "integer", "minimum": 1024, "maximum": 8589934592 },
         "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 60000 },
         "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
       }
     },
+    "pathString": {
+      "type": "string", "minLength": 1, "maxLength": 1024,
+      "allOf": [
+        { "pattern": "[^ \\t\\r\\n]" },
+        { "pattern": "^(?:[^\\uD800-\\uDFFF]|[\\uD800-\\uDBFF][\\uDC00-\\uDFFF])*$" }
+      ]
+    },
+    "cursorString": {
+      "type": "string", "minLength": 1, "maxLength": 64,
+      "allOf": [
+        { "pattern": "[^ \\t\\r\\n]" },
+        { "pattern": "^(?:[^\\uD800-\\uDFFF]|[\\uD800-\\uDBFF][\\uDC00-\\uDFFF])*$" }
+      ]
+    },
+    "errorString": {
+      "type": "string", "minLength": 1,
+      "pattern": "^(?:[^\\uD800-\\uDFFF]|[\\uD800-\\uDBFF][\\uDC00-\\uDFFF])*$"
+    },
     "request": {
+      "oneOf": [
+        { "$ref": "#/$defs/inspectRequest" },
+        { "$ref": "#/$defs/listLayersRequest" },
+        { "$ref": "#/$defs/getThumbnailRequest" }
+      ]
+    },
+    "inspectRequest": {
       "type": "object", "additionalProperties": false,
       "required": ["schema_version", "operation", "path", "allowed_roots", "limits"],
       "properties": {
-        "schema_version": { "const": "1.0" }, "operation": { "enum": ["inspect", "list_layers", "get_thumbnail"] },
-        "path": { "type": "string", "minLength": 1 },
-        "allowed_roots": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
-        "cache_dir": { "type": "string", "minLength": 1 }, "limits": { "$ref": "#/$defs/limits" },
-        "cursor": { "type": "string", "minLength": 1 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        "schema_version": { "const": "1.0" }, "operation": { "const": "inspect" },
+        "path": { "$ref": "#/$defs/pathString" },
+        "allowed_roots": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "$ref": "#/$defs/pathString" } },
+        "limits": { "$ref": "#/$defs/limits" }
+      }
+    },
+    "listLayersRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "operation", "path", "allowed_roots", "limits"],
+      "properties": {
+        "schema_version": { "const": "1.0" }, "operation": { "const": "list_layers" },
+        "path": { "$ref": "#/$defs/pathString" },
+        "allowed_roots": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "$ref": "#/$defs/pathString" } },
+        "limits": { "$ref": "#/$defs/limits" },
+        "cursor": { "$ref": "#/$defs/cursorString" }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+      }
+    },
+    "getThumbnailRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "operation", "path", "allowed_roots", "cache_dir", "limits"],
+      "properties": {
+        "schema_version": { "const": "1.0" }, "operation": { "const": "get_thumbnail" },
+        "path": { "$ref": "#/$defs/pathString" },
+        "allowed_roots": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "$ref": "#/$defs/pathString" } },
+        "cache_dir": { "$ref": "#/$defs/pathString" }, "limits": { "$ref": "#/$defs/limits" }
       }
     },
     "successResponse": {
@@ -90,7 +135,7 @@
       "required": ["schema_version", "ok", "error"],
       "properties": {
         "schema_version": { "const": "1.0" }, "ok": { "const": false },
-        "error": { "type": "object", "additionalProperties": false, "required": ["code", "message", "retryable"], "properties": { "code": { "type": "string", "minLength": 1 }, "message": { "type": "string", "minLength": 1 }, "retryable": { "type": "boolean" } } }
+        "error": { "type": "object", "additionalProperties": false, "required": ["code", "message", "retryable"], "properties": { "code": { "$ref": "#/$defs/errorString" }, "message": { "$ref": "#/$defs/errorString" }, "retryable": { "type": "boolean" } } }
       }
     }
   }

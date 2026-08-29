@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "operation": "list_layers",
+  "path": "__TEST_DOCUMENT__",
+  "allowed_roots": ["__TEST_ALLOWED_ROOT__"],
+  "limits": {
+    "max_file_bytes": 1048576,
+    "timeout_ms": 1000,
+    "max_output_bytes": 1048576
+  },
+  "cursor": "\udc00",
+  "limit": 20
+}

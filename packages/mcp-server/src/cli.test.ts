@@ -96,7 +96,7 @@ test("実 OS pipe で stdin を早期 close しても EPIPE 後に次のCLI呼�
 
   await assert.rejects(
     invokeCli(
-      { ...request, path: "x".repeat(120 * 1024) },
+      request,
       { ...config, cliPath: earlyCloseCli, timeoutMs: 2_000 },
       undefined,
       { beforeStdinWrite: waitForClosedStdin },
@@ -135,6 +135,14 @@ test("入力JSONが上限を超える場合は子CLIを起動しない", async (
   const oversized = { ...request, path: "x".repeat(128 * 1024) };
   await assert.rejects(
     invokeCli(oversized, config, (() => { throw new Error("must not spawn"); }) as typeof import("node:child_process").spawn),
+    (error: unknown) => typeof error === "object" && error !== null && (error as { code?: string }).code === "INVALID_REQUEST",
+  );
+});
+
+test("共有契約外の lone surrogate request は子CLIを起動しない", async () => {
+  const invalid = { ...request, path: "\uD800" };
+  await assert.rejects(
+    invokeCli(invalid, config, (() => { throw new Error("must not spawn"); }) as typeof import("node:child_process").spawn),
     (error: unknown) => typeof error === "object" && error !== null && (error as { code?: string }).code === "INVALID_REQUEST",
   );
 });

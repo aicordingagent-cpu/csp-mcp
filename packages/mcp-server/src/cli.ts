@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import type { ServerConfig } from "./config.js";
-import { CliProtocolError, parseCliResponse, type CliRequest, type CliResponse } from "./protocol.js";
+import {
+  CliProtocolError,
+  isCliRequest,
+  parseCliResponse,
+  type CliRequest,
+  type CliResponse,
+} from "./protocol.js";
 
 const MAX_REQUEST_BYTES = 128 * 1024;
 const FORCE_KILL_DELAY_MS = 250;
@@ -23,6 +29,9 @@ export async function invokeCli(
   const requestBody = Buffer.from(JSON.stringify(request));
   if (requestBody.length > MAX_REQUEST_BYTES) {
     throw new CliProtocolError("INVALID_REQUEST", "The parser CLI request exceeds the supported input limit.");
+  }
+  if (!isCliRequest(request)) {
+    throw new CliProtocolError("INVALID_REQUEST", "The parser CLI request did not satisfy the shared request contract.");
   }
 
   return new Promise<CliResponse>((resolve, reject) => {

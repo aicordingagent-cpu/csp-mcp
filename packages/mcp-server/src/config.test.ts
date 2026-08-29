@@ -24,3 +24,12 @@ test("設定は OS の path delimiter で複数許可ルートを分割する", 
   assert.deepEqual(config.allowedRoots, [path.resolve("synthetic-documents-a"), path.resolve("synthetic-documents-b")]);
   assert.equal(config.timeoutMs, 2500);
 });
+
+test("macOS system alias の cache path は Rust の capability 検証まで語彙的に保持する", () => {
+  const config = loadConfig({
+    CSP_DOCUMENT_ALLOWED_ROOTS: path.resolve("synthetic-documents"),
+    CSP_DOCUMENT_CACHE_DIR: "/tmp/csp-document-synthetic-cache",
+  });
+
+  assert.equal(config.cacheDir, "/tmp/csp-document-synthetic-cache");
+});

@@ -7,6 +7,8 @@ pub struct CspError {
 
 impl CspError {
     pub const fn new(code: &'static str, message: &'static str, retryable: bool) -> Self {
+        assert!(!code.is_empty(), "CSP error code must not be empty");
+        assert!(!message.is_empty(), "CSP error message must not be empty");
         Self {
             code,
             message,
