@@ -69,19 +69,20 @@
     "blendMode": { "type": "object", "additionalProperties": false, "required": ["raw", "name"], "properties": { "raw": { "type": "integer" }, "name": { "type": ["string", "null"] } } },
     "thumbnailAvailableResult": {
       "type": "object", "additionalProperties": false,
-      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height"],
+      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height", "data_base64"],
       "properties": {
         "operation": { "const": "get_thumbnail" }, "available": { "const": true }, "source": { "const": "saved_canvas_preview" },
         "cache_key": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "mime_type": { "const": "image/png" },
-        "bytes": { "type": "integer", "minimum": 0 }, "width": { "type": "integer", "minimum": 0 }, "height": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 }, "width": { "type": "integer", "minimum": 0 }, "height": { "type": "integer", "minimum": 0 },
+        "data_base64": { "type": "string", "contentEncoding": "base64", "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$" }
       }
     },
     "thumbnailUnavailableResult": {
       "type": "object", "additionalProperties": false,
-      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height"],
+      "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height", "data_base64"],
       "properties": {
         "operation": { "const": "get_thumbnail" }, "available": { "const": false }, "source": { "const": "saved_canvas_preview" },
-        "cache_key": { "const": null }, "mime_type": { "const": null }, "bytes": { "const": null }, "width": { "const": null }, "height": { "const": null }
+        "cache_key": { "const": null }, "mime_type": { "const": null }, "bytes": { "const": null }, "width": { "const": null }, "height": { "const": null }, "data_base64": { "const": null }
       }
     },
     "errorResponse": {

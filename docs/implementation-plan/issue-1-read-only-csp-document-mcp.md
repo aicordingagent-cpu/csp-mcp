@@ -10,7 +10,7 @@ CLIP STUDIO PAINT の `.clip` 文書を、ネットワーク・GUI・原本へ�
 2. `crates/csp-document-cli` に JSON stdin / JSON stdout 1件の Rust CLI を置く。
 3. 管理 fork `aicordingagent-cpu/clipfile-rs` を immutable revision `bd88467fa80e63ad48c6c713fbfb5a8a116d798a` に固定し、`default-features = false` と `sqlite` のみを有効化する。`write` feature は有効化しない。
 4. `contracts/` に CLI の schema v1.0 と相互運用 fixture を置き、Rust と TypeScript の両方で検証する。
-5. canonical path、許可ルート、symlink escape、拡張子、magic、サイズ、タイムアウト、出力上限を二重に検証する。
+5. canonical path、許可ルート、symlink escape、拡張子、magic、サイズ、path/cursor 長、タイムアウト、出力上限を二重に検証する。レイヤー一覧は反復走査・深さ/走査数上限・早期ページ収集にする。
 6. サムネイルは保存済み `CanvasPreview` のみを content-addressed cache に抽出し、原本の隣接先には書き出さない。
 
 ## 変更予定

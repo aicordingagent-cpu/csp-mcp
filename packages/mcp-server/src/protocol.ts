@@ -56,6 +56,8 @@ export interface ThumbnailAvailableResult {
   bytes: number;
   width: number;
   height: number;
+  /** Rust CLI が検査済み preview bytes から直接作る canonical base64。Node は cache を再 open しない。 */
+  data_base64: string;
 }
 
 export interface ThumbnailUnavailableResult {
@@ -67,6 +69,7 @@ export interface ThumbnailUnavailableResult {
   bytes: null;
   width: null;
   height: null;
+  data_base64: null;
 }
 
 export type ToolResult =
@@ -199,13 +202,25 @@ function isLayerItem(value: unknown): value is LayerItem {
 }
 
 function isThumbnailResult(value: Record<string, unknown>): boolean {
-  const keys = ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height"];
+  const keys = ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height", "data_base64"];
   if (!hasExactKeys(value, keys) || typeof value.available !== "boolean" || value.source !== "saved_canvas_preview") return false;
   if (value.available) {
-    return typeof value.cache_key === "string" && value.mime_type === "image/png" &&
-      isNonNegativeInteger(value.bytes) && isNonNegativeInteger(value.width) && isNonNegativeInteger(value.height);
+    return typeof value.cache_key === "string" && /^[a-f0-9]{64}$/.test(value.cache_key) && value.mime_type === "image/png" &&
+      isNonNegativeInteger(value.bytes) && isNonNegativeInteger(value.width) && isNonNegativeInteger(value.height) &&
+      isCanonicalBase64(value.data_base64, value.bytes);
   }
-  return value.cache_key === null && value.mime_type === null && value.bytes === null && value.width === null && value.height === null;
+  return value.cache_key === null && value.mime_type === null && value.bytes === null && value.width === null && value.height === null &&
+    value.data_base64 === null;
+}
+
+/** Buffer の寛容な decode を避け、bytes と一致する canonical base64 だけを受け入れる。 */
+function isCanonicalBase64(value: unknown, expectedBytes: number): value is string {
+  if (typeof value !== "string") return false;
+  const encodedLength = Math.ceil(expectedBytes / 3) * 4;
+  if (!Number.isSafeInteger(encodedLength) || value.length !== encodedLength) return false;
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
+  const decoded = Buffer.from(value, "base64");
+  return decoded.length === expectedBytes && decoded.toString("base64") === value;
 }
 
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {

@@ -18,7 +18,7 @@ npm run build
 cargo build --release -p csp-document-cli
 ```
 
-MCP サーバーから Rust CLI を見つけられるよう、`csp-document-cli` を PATH 上に置くか、`CSP_DOCUMENT_CLI` に実行可能名を指定します。MCP サーバー自体は `csp-document-mcp` として起動します。
+MCP サーバーはビルド後の Node entrypoint を `node` で起動し、Rust CLI は `CSP_DOCUMENT_CLI` に絶対パスで指定します。下記の `<INSTALL_ROOT>` は、このリポジトリを置いた実在の絶対パスへ必ず置き換えてください。placeholder のままでは起動しません。
 
 必須環境変数は次のとおりです。値は利用者環境の値へ置き換え、実在するローカルパスを設定例や Git に記録しないでください。
 
@@ -33,19 +33,19 @@ MCP サーバーから Rust CLI を見つけられるよう、`csp-document-cli`
 
 ## stdio 設定例
 
-以下は実在のローカル絶対パスを含まない雛形です。`<ALLOWED_ROOT>` と `<CACHE_DIRECTORY>` は利用者の値へ置き換えます。cache は原本ディレクトリ内に設定できません。
+以下は実在のローカル絶対パスを含まない雛形です。`<INSTALL_ROOT>`、`<ALLOWED_ROOT>`、`<CACHE_DIRECTORY>` は利用者の値へ置き換えます。`<INSTALL_ROOT>` 配下の Node entrypoint と Rust CLI は絶対パスで指定するため、PATH に package bin を追加する必要はありません。cache は原本ディレクトリ内に設定できません。
 
 Codex の設定例:
 
 ```toml
 [mcp_servers.csp-document]
-command = "csp-document-mcp"
-args = []
+command = "node"
+args = ["<INSTALL_ROOT>/packages/mcp-server/dist/index.js"]
 
 [mcp_servers.csp-document.env]
 CSP_DOCUMENT_ALLOWED_ROOTS = "<ALLOWED_ROOT>"
 CSP_DOCUMENT_CACHE_DIR = "<CACHE_DIRECTORY>"
-CSP_DOCUMENT_CLI = "csp-document-cli"
+CSP_DOCUMENT_CLI = "<INSTALL_ROOT>/target/release/csp-document-cli"
 ```
 
 Claude Code の設定例:
@@ -54,12 +54,12 @@ Claude Code の設定例:
 {
   "mcpServers": {
     "csp-document": {
-      "command": "csp-document-mcp",
-      "args": [],
+      "command": "node",
+      "args": ["<INSTALL_ROOT>/packages/mcp-server/dist/index.js"],
       "env": {
         "CSP_DOCUMENT_ALLOWED_ROOTS": "<ALLOWED_ROOT>",
         "CSP_DOCUMENT_CACHE_DIR": "<CACHE_DIRECTORY>",
-        "CSP_DOCUMENT_CLI": "csp-document-cli"
+        "CSP_DOCUMENT_CLI": "<INSTALL_ROOT>/target/release/csp-document-cli"
       }
     }
   }
@@ -72,7 +72,7 @@ Claude Code の設定例:
 - 入力は許可 root の canonical path 内に限定します。POSIX では検査済みの file descriptor を parser に渡し、symlink/rename 差替え、`.clip` 以外、magic 不一致、サイズ超過、タイムアウト、出力超過を拒否します。
 - Rust dependency は managed fork `aicordingagent-cpu/clipfile-rs` の revision `bd88467fa80e63ad48c6c713fbfb5a8a116d798a` に固定しています。`default-features = false` と `sqlite` だけを有効化し、`write` feature は有効化しません。
 - レイヤーの `visible` と `folder` は、それぞれの raw flags の bit 0 で判定します。`drawing_order` は検証済みツリーの走査順であり、レンダリングを実行して得た z-index ではありません。
-- サムネイルは保存済み PNG preview を hash 名の cache にだけ抽出します。新規合成や再レンダリングは行わず、原本隣接には出力しません。
+- サムネイルは保存済み PNG preview を hash 名の cache にだけ抽出します。新規合成や再レンダリングは行わず、原本隣接には出力しません。Node.js は cache pathname を再 open せず、Rust CLI が検証済み preview bytes から返す上限付き base64 payload を PNG magic と content hash で照合して MCP image に変換します。cache や原本のローカル path は MCP response に含めません。
 - 解析時に利用者文書の内容・パス・レイヤー名をログへ出力しません。クライアント利用側のデータ分類や保存先は、このリポジトリでは規定しません。
 
 詳細は [実装計画](docs/implementation-plan/issue-1-read-only-csp-document-mcp.md)、[セキュリティ方針](docs/implementation-plan/issue-1-security-policy.md)、[fork/upstream 方針](docs/implementation-plan/issue-1-oss-fork-upstream-policy.md) を参照してください。

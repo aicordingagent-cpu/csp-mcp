@@ -158,6 +158,22 @@ impl CspError {
         )
     }
 
+    pub const fn layer_limit_exceeded() -> Self {
+        Self::new(
+            "LAYER_LIMIT_EXCEEDED",
+            "The requested layer traversal exceeds the safe inspection limit.",
+            false,
+        )
+    }
+
+    pub const fn layer_depth_exceeded() -> Self {
+        Self::new(
+            "LAYER_DEPTH_EXCEEDED",
+            "The requested layer traversal exceeds the safe nesting-depth limit.",
+            false,
+        )
+    }
+
     pub const fn output_limit_exceeded() -> Self {
         Self::new(
             "OUTPUT_LIMIT_EXCEEDED",

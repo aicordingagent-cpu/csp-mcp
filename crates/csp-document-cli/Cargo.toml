@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 # write feature は明示的に有効化しない。sqlite は読み取り専用の文書モデル取得にだけ使用する。
+base64 = "0.22.1"
 clipfile = { git = "https://github.com/aicordingagent-cpu/clipfile-rs", rev = "bd88467fa80e63ad48c6c713fbfb5a8a116d798a", default-features = false, features = ["sqlite"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"

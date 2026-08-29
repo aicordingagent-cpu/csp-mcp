@@ -18,12 +18,12 @@
 
 ## スクリプトが確認すること
 
-`scripts/human-test/issue-1-read-only-csp-document-mcp-local-rehearsal.sh` は実 `.clip` を開かない。依存済み環境で自動テストを実行し、実行前後の worktree を比較する。
+`scripts/human-test/issue-1-read-only-csp-document-mcp-local-rehearsal.sh` は実 `.clip` を開かない。依存済み環境で自動テストを実行し、実行前後の worktree を比較する。証跡は内容、絶対 path、コマンド全文を保存せず、固定の step 識別子と合否だけを保存する。
 
 - [ ] `npm test` と `npm run typecheck` が成功する。
-- [ ] `cargo test --workspace` が成功する。
+- [ ] `cargo test --workspace --locked` が成功する。
 - [ ] evidence 以外に worktree 差分が増えていない。
-- [ ] `stdout.log`、`stderr.log`、`commands.log`、`summary.json` が evidence に保存される。
+- [ ] `stdout.log`、`stderr.log`、`commands.log`、`summary.json` が evidence に保存され、`summary.json` の `evidence_dir` は安全な相対識別子である。
 
 ## 準備
 
@@ -46,7 +46,7 @@ stat -f "%z %m" "<ABSOLUTE_DOCUMENT_PATH>"
 bash scripts/human-test/issue-1-read-only-csp-document-mcp-local-rehearsal.sh
 ```
 
-2. [ ] `summary.json` の `status` が `passed` であることを確認する。evidence のパスはスクリプト末尾に表示される。
+2. [ ] `summary.json` の `status` が `passed` であることを確認する。スクリプト末尾に表示される evidence はリポジトリ内の相対識別子であり、絶対 path を共有しない。
 3. [ ] Codex または Claude Code を再起動し、`csp-document` MCP が利用可能であることを確認する。
 4. [ ] `csp_inspect_document` に次を渡す。
 
@@ -55,8 +55,8 @@ bash scripts/human-test/issue-1-read-only-csp-document-mcp-local-rehearsal.sh
 ```
 
 5. [ ] `csp_list_layers` に同じ path を渡す。複数ページなら返却された `next_cursor` を次回の `cursor` に渡す。
-6. [ ] `csp_get_thumbnail` に同じ path を渡す。保存済み preview がない文書では `available: false` が正常な結果である。
-7. [ ] preview が返った場合、画像が新規レンダリングではなく保存済み `CanvasPreview` と説明されていること、cache に hash 名の PNG があることを確認する。
+6. [ ] `csp_get_thumbnail` に同じ path を渡す。保存済み preview がない文書では `available: false` が正常な結果である。preview がある文書では、保存済み `CanvasPreview` の画像が返ることを確認する。
+7. [ ] 画像が新規レンダリングではなく保存済み `CanvasPreview` と説明されていることを確認する。MCP response に cache や原本のローカル path が含まれず、いずれの場合も原本隣接への出力や原本の変更がないことを確認する。
 8. [ ] 手順 5 で控えた 2 コマンドをもう一度実行し、原本のハッシュとサイズ・更新時刻が一致することを確認する。
 
 ## OK の見え方
@@ -69,7 +69,7 @@ bash scripts/human-test/issue-1-read-only-csp-document-mcp-local-rehearsal.sh
 ## NG のときに AI へ渡すもの
 
 - [ ] 実行した手順番号、MCP tool 名、終了コードを伝える。
-- [ ] `docs/evidence/issue-1-read-only-csp-document-mcp/<timestamp>/summary.json` と対応する stdout/stderr/commands log のパスを伝える。
+- [ ] `docs/evidence/issue-1-read-only-csp-document-mcp/<timestamp>/summary.json` と対応する stdout/stderr/commands log の相対識別子を伝える。内容やローカル絶対 path は共有しない。
 - [ ] 原本については実 path、作品名、画像、内容を共有せず、ハッシュが前後で一致しなかったかだけを伝える。
 - [ ] 以下の手順書のパスを添える: `docs/test-manual/issue-1-read-only-csp-document-mcp.md`。
 

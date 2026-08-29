@@ -2,7 +2,7 @@
 
 ## Git 管理するテストデータ
 
-この Issue で Git 管理する fixture は JSON contract のみである。fixture の layer ID、canvas ID、名前、cache key は synthetic 値であり、実 `.clip`、画像、CSP 内部パス、作品名、利用者パス、資格情報、実データ由来ハッシュを含まない。
+この Issue で Git 管理する fixture は JSON contract のみである。fixture の layer ID、canvas ID、名前、cache key は synthetic 値であり、実 `.clip`、画像、CSP 内部パス、作品名、利用者パス、資格情報、実データ由来ハッシュを含まない。available thumbnail の `data_base64` は完全な画像ではない PNG signature mock と、その生成hashだけである。
 
 Rust テストは一時ディレクトリ内に最小の synthetic byte 列を生成し、次を確認する。
 

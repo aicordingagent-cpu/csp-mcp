@@ -31,7 +31,13 @@ test("TypeScript は共有 request fixture と schema version を扱える", asy
 });
 
 test("TypeScript は共有 response fixture を構造化 response として読む", async () => {
-  for (const name of ["response-inspect.json", "response-layers.json", "response-error.json"]) {
+  for (const name of [
+    "response-inspect.json",
+    "response-layers.json",
+    "response-thumbnail-available.json",
+    "response-thumbnail-unavailable.json",
+    "response-error.json",
+  ]) {
     const text = await readFile(new URL(`../../../contracts/fixtures/${name}`, import.meta.url), "utf8");
     const response = parseCliResponse(Buffer.from(text));
     assert.equal(response.schema_version, "1.0");
@@ -70,4 +76,31 @@ test("成功 result の operation・必須 field・追加 field を fail-closed 
   const additional = structuredClone(inspect);
   Object.assign(additional.result, { unexpected: true });
   assert.throws(() => parseCliResponse(Buffer.from(JSON.stringify(additional))), /invalid response contract/);
+});
+
+test("thumbnail成功payloadはbytes長とcanonical base64を厳密に一致させる", () => {
+  const thumbnail = {
+    schema_version: "1.0",
+    ok: true,
+    result: {
+      operation: "get_thumbnail",
+      available: true,
+      source: "saved_canvas_preview",
+      cache_key: "4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6",
+      mime_type: "image/png",
+      bytes: 8,
+      width: 16,
+      height: 8,
+      data_base64: "iVBORw0KGgo=",
+    },
+  };
+  assert.doesNotThrow(() => parseCliResponse(Buffer.from(JSON.stringify(thumbnail)), "get_thumbnail"));
+
+  const missingPayload = structuredClone(thumbnail) as { result: Record<string, unknown> };
+  delete missingPayload.result.data_base64;
+  assert.throws(() => parseCliResponse(Buffer.from(JSON.stringify(missingPayload))), /invalid response contract/);
+
+  const wrongLength = structuredClone(thumbnail);
+  wrongLength.result.bytes = 9;
+  assert.throws(() => parseCliResponse(Buffer.from(JSON.stringify(wrongLength))), /invalid response contract/);
 });

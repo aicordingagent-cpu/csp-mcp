@@ -6,7 +6,8 @@ use crate::{
     error::CspError,
     safety::ValidatedInput,
 };
-use clipfile::{ClipFile, Document, LayerTree, Limits};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use clipfile::{ClipFile, Document, Limits};
 use std::{
     fs::File,
     sync::{mpsc, Arc},
@@ -14,9 +15,19 @@ use std::{
     time::Duration,
 };
 
+const MAX_LAYER_VISITS: usize = 50_000;
+const MAX_LAYER_DEPTH: u32 = 256;
+// JSON response と MCP content wrapper の固定部分を保守的に予約する。
+const THUMBNAIL_RESPONSE_RESERVED_BYTES: usize = 512;
+
 pub trait ParserAdapter: Send + Sync + 'static {
     fn inspect(&self, input: &ValidatedInput) -> Result<InspectResult, CspError>;
-    fn list_layers(&self, input: &ValidatedInput) -> Result<Vec<LayerItem>, CspError>;
+    fn list_layers(
+        &self,
+        input: &ValidatedInput,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<LayerItem>, Option<String>), CspError>;
     fn get_thumbnail(&self, input: &ValidatedInput) -> Result<ThumbnailResult, CspError>;
 }
 
@@ -41,14 +52,19 @@ impl ParserAdapter for ClipfileAdapter {
         })
     }
 
-    fn list_layers(&self, input: &ValidatedInput) -> Result<Vec<LayerItem>, CspError> {
+    fn list_layers(
+        &self,
+        input: &ValidatedInput,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
         let mut clip = open_clip(input)?;
         clip.validate()
             .map_err(|_| CspError::parser_validation_failed())?;
         let document = clip
             .read_document()
             .map_err(|_| CspError::parser_validation_failed())?;
-        flatten_layers(&document)
+        flatten_layers_page(&document, cursor, limit)
     }
 
     fn get_thumbnail(&self, input: &ValidatedInput) -> Result<ThumbnailResult, CspError> {
@@ -80,11 +96,15 @@ impl ParserAdapter for ClipfileAdapter {
                 bytes: None,
                 width: None,
                 height: None,
+                data_base64: None,
             });
         };
-        if !preview.is_png() || preview.data().len() > input.limits.max_output_bytes {
+        if !preview.is_png() {
             return Err(CspError::output_limit_exceeded());
         }
+        // preview は検証済み document FD から得たメモリ上の bytes だけを使う。
+        // Node が cache pathname を再解決しないよう、content-addressed cache 保存前の同一 bytes を返す。
+        let data_base64 = encode_thumbnail_payload(preview.data(), input.limits.max_output_bytes)?;
         let cache_key = input.store_thumbnail(preview.data())?;
 
         Ok(ThumbnailResult {
@@ -95,8 +115,24 @@ impl ParserAdapter for ClipfileAdapter {
             bytes: Some(preview.data().len()),
             width: Some(preview.width()),
             height: Some(preview.height()),
+            data_base64: Some(data_base64),
         })
     }
+}
+
+fn encode_thumbnail_payload(bytes: &[u8], max_output_bytes: usize) -> Result<String, CspError> {
+    let groups = bytes
+        .len()
+        .checked_add(2)
+        .ok_or_else(CspError::output_limit_exceeded)?
+        / 3;
+    let encoded_length = groups
+        .checked_mul(4)
+        .ok_or_else(CspError::output_limit_exceeded)?;
+    if encoded_length > max_output_bytes.saturating_sub(THUMBNAIL_RESPONSE_RESERVED_BYTES) {
+        return Err(CspError::output_limit_exceeded());
+    }
+    Ok(STANDARD.encode(bytes))
 }
 
 pub fn execute_request(request: CliRequest, adapter: Arc<dyn ParserAdapter>) -> CliResponse {
@@ -112,8 +148,7 @@ pub fn execute_request(request: CliRequest, adapter: Arc<dyn ParserAdapter>) -> 
     let result = run_with_timeout(timeout_ms, move || match operation {
         Operation::Inspect => adapter.inspect(&input).map(ToolResult::Inspect),
         Operation::ListLayers => adapter
-            .list_layers(&input)
-            .and_then(|layers| paginate_layers(layers, cursor.as_deref(), page_limit))
+            .list_layers(&input, cursor.as_deref(), page_limit)
             .map(|(items, next_cursor)| ToolResult::ListLayers { items, next_cursor }),
         Operation::GetThumbnail => adapter
             .get_thumbnail(&input)
@@ -159,98 +194,182 @@ fn parser_limits(input: &ValidatedInput) -> Limits {
         .with_max_preview_bytes(input.limits.max_output_bytes as u64)
 }
 
-fn flatten_layers(document: &Document) -> Result<Vec<LayerItem>, CspError> {
-    let canvas_ids = document
+fn flatten_layers_page(
+    document: &Document,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
+    let offset = cursor.map_or(Ok(0), parse_cursor)?;
+    let roots = document
         .canvases()
         .iter()
-        .map(|canvas| canvas.id())
-        .collect::<Vec<_>>();
-    let mut items = Vec::new();
-    let mut drawing_order = 0_u64;
+        .map(|canvas| {
+            let tree = document
+                .layer_tree(canvas.id())
+                .ok_or_else(CspError::parser_validation_failed)?;
+            Ok(TraversalNode {
+                canvas_id: canvas.id(),
+                layer_id: tree.root_layer_id(),
+                parent_id: None,
+                depth: 0,
+            })
+        })
+        .collect::<Result<Vec<_>, CspError>>()?;
 
-    for canvas_id in canvas_ids {
-        let tree = document
-            .layer_tree(canvas_id)
-            .ok_or_else(CspError::parser_validation_failed)?;
-        walk_layer_tree(
-            document,
-            tree,
-            canvas_id,
-            tree.root_layer_id(),
-            None,
-            0,
-            &mut drawing_order,
-            &mut items,
-        )?;
-    }
-
-    Ok(items)
+    walk_preorder_page(
+        roots,
+        offset,
+        limit,
+        |node, drawing_order| {
+            let tree = document
+                .layer_tree(node.canvas_id)
+                .ok_or_else(CspError::parser_validation_failed)?;
+            let layer = document
+                .layer(node.layer_id)
+                .ok_or_else(CspError::parser_validation_failed)?;
+            let children = tree
+                .children_of(node.layer_id)
+                .ok_or_else(CspError::parser_validation_failed)?;
+            let raw_kind = layer.kind().raw();
+            let raw_visibility = layer.visibility_flags();
+            let raw_folder = layer.folder_flags();
+            Ok(LayerItem {
+                id: layer.id().to_string(),
+                parent_id: node.parent_id.map(|id| id.to_string()),
+                canvas_id: node.canvas_id.to_string(),
+                name: layer.name().map(ToOwned::to_owned),
+                depth: node.depth,
+                drawing_order,
+                kind: LayerKindValue {
+                    raw: raw_kind,
+                    classification: classify_layer_kind(raw_kind),
+                },
+                // visibility/folder は CSP の flags の bit 0 だけで判定する。
+                visible: bit_zero_is_set(raw_visibility),
+                opacity: OpacityValue {
+                    raw: layer.opacity(),
+                    normalized: layer.opacity_fraction(),
+                },
+                blend_mode: BlendModeValue {
+                    raw: layer.blend_mode().raw(),
+                    name: layer.blend_mode().known_name(),
+                },
+                folder: bit_zero_is_set(raw_folder),
+                children_count: children.len(),
+            })
+        },
+        |node, child_index| {
+            let tree = document
+                .layer_tree(node.canvas_id)
+                .ok_or_else(CspError::parser_validation_failed)?;
+            Ok(tree
+                .children_of(node.layer_id)
+                .ok_or_else(CspError::parser_validation_failed)?
+                .get(child_index)
+                .copied())
+        },
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_layer_tree(
-    document: &Document,
-    tree: &LayerTree,
+#[derive(Clone, Copy)]
+struct TraversalNode {
     canvas_id: i64,
     layer_id: i64,
     parent_id: Option<i64>,
     depth: u32,
-    drawing_order: &mut u64,
-    items: &mut Vec<LayerItem>,
-) -> Result<(), CspError> {
-    let layer = document
-        .layer(layer_id)
-        .ok_or_else(CspError::parser_validation_failed)?;
-    let children = tree
-        .children_of(layer_id)
-        .ok_or_else(CspError::parser_validation_failed)?;
-    let raw_kind = layer.kind().raw();
-    let raw_visibility = layer.visibility_flags();
-    let raw_folder = layer.folder_flags();
-    items.push(LayerItem {
-        id: layer.id().to_string(),
-        parent_id: parent_id.map(|id| id.to_string()),
-        canvas_id: canvas_id.to_string(),
-        name: layer.name().map(ToOwned::to_owned),
-        depth,
-        drawing_order: *drawing_order,
-        kind: LayerKindValue {
-            raw: raw_kind,
-            classification: classify_layer_kind(raw_kind),
-        },
-        // visibility/folder は CSP の flags の bit 0 だけで判定する。
-        visible: bit_zero_is_set(raw_visibility),
-        opacity: OpacityValue {
-            raw: layer.opacity(),
-            normalized: layer.opacity_fraction(),
-        },
-        blend_mode: BlendModeValue {
-            raw: layer.blend_mode().raw(),
-            name: layer.blend_mode().known_name(),
-        },
-        folder: bit_zero_is_set(raw_folder),
-        children_count: children.len(),
-    });
-    *drawing_order = drawing_order
-        .checked_add(1)
-        .ok_or_else(CspError::parser_validation_failed)?;
+}
 
-    let next_depth = depth
-        .checked_add(1)
-        .ok_or_else(CspError::parser_validation_failed)?;
-    for child_id in children {
-        walk_layer_tree(
-            document,
-            tree,
-            canvas_id,
-            *child_id,
-            Some(layer_id),
-            next_depth,
-            drawing_order,
-            items,
-        )?;
+#[derive(Clone, Copy)]
+enum TraversalWork {
+    Node(TraversalNode),
+    NextChild {
+        parent: TraversalNode,
+        child_index: usize,
+    },
+}
+
+/// stack による preorder 走査。ページ末尾の次の 1 件だけを確認して next_cursor を確定する。
+fn walk_preorder_page<T>(
+    roots: Vec<TraversalNode>,
+    offset: usize,
+    limit: usize,
+    mut visit: impl FnMut(&TraversalNode, u64) -> Result<T, CspError>,
+    mut child_at: impl FnMut(&TraversalNode, usize) -> Result<Option<i64>, CspError>,
+) -> Result<(Vec<T>, Option<String>), CspError> {
+    if limit == 0 {
+        return Err(CspError::invalid_request());
     }
-    Ok(())
+    let mut stack = roots
+        .into_iter()
+        .rev()
+        .map(TraversalWork::Node)
+        .collect::<Vec<_>>();
+    let mut visited = 0_usize;
+    let mut items = Vec::with_capacity(limit);
+
+    while let Some(work) = stack.pop() {
+        let node = match work {
+            TraversalWork::Node(node) => node,
+            TraversalWork::NextChild {
+                parent,
+                child_index,
+            } => {
+                let Some(layer_id) = child_at(&parent, child_index)? else {
+                    continue;
+                };
+                let next_index = child_index
+                    .checked_add(1)
+                    .ok_or_else(CspError::layer_limit_exceeded)?;
+                let depth = parent
+                    .depth
+                    .checked_add(1)
+                    .ok_or_else(CspError::layer_depth_exceeded)?;
+                stack.push(TraversalWork::NextChild {
+                    parent,
+                    child_index: next_index,
+                });
+                stack.push(TraversalWork::Node(TraversalNode {
+                    canvas_id: parent.canvas_id,
+                    layer_id,
+                    parent_id: Some(parent.layer_id),
+                    depth,
+                }));
+                continue;
+            }
+        };
+        if visited >= MAX_LAYER_VISITS {
+            return Err(CspError::layer_limit_exceeded());
+        }
+        if visited >= offset && items.len() == limit {
+            let next_offset = offset
+                .checked_add(items.len())
+                .ok_or_else(CspError::layer_limit_exceeded)?;
+            return Ok((items, Some(format!("offset:{next_offset}"))));
+        }
+        let drawing_order = u64::try_from(visited).map_err(|_| CspError::layer_limit_exceeded())?;
+        let first_child = child_at(&node, 0)?;
+        if node.depth >= MAX_LAYER_DEPTH && first_child.is_some() {
+            return Err(CspError::layer_depth_exceeded());
+        }
+        let item = visit(&node, drawing_order)?;
+        visited += 1;
+
+        if visited > offset {
+            items.push(item);
+        }
+
+        if first_child.is_some() {
+            stack.push(TraversalWork::NextChild {
+                parent: node,
+                child_index: 0,
+            });
+        }
+    }
+
+    if offset > visited {
+        return Err(CspError::invalid_cursor());
+    }
+    Ok((items, None))
 }
 
 fn classify_layer_kind(raw: i64) -> &'static str {
@@ -271,28 +390,6 @@ fn bit_zero_is_set(value: i64) -> bool {
     value & 1 != 0
 }
 
-fn paginate_layers(
-    layers: Vec<LayerItem>,
-    cursor: Option<&str>,
-    limit: usize,
-) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
-    let offset = match cursor {
-        None => 0,
-        Some(cursor) => parse_cursor(cursor)?,
-    };
-    if offset > layers.len() {
-        return Err(CspError::invalid_cursor());
-    }
-    let end = offset.saturating_add(limit).min(layers.len());
-    let next_cursor = (end < layers.len()).then(|| format!("offset:{end}"));
-    let page = layers
-        .into_iter()
-        .skip(offset)
-        .take(end.saturating_sub(offset))
-        .collect();
-    Ok((page, next_cursor))
-}
-
 fn parse_cursor(cursor: &str) -> Result<usize, CspError> {
     cursor
         .strip_prefix("offset:")
@@ -302,36 +399,10 @@ fn parse_cursor(cursor: &str) -> Result<usize, CspError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bit_zero_is_set, paginate_layers};
-    use crate::contract::{
-        BlendModeValue, LayerItem, LayerKindValue, OpacityValue,
+    use super::{
+        bit_zero_is_set, encode_thumbnail_payload, walk_preorder_page, TraversalNode,
+        MAX_LAYER_DEPTH, MAX_LAYER_VISITS,
     };
-
-    fn synthetic_layer(id: &str) -> LayerItem {
-        LayerItem {
-            id: id.to_owned(),
-            parent_id: None,
-            canvas_id: "synthetic-canvas".to_owned(),
-            name: None,
-            depth: 0,
-            drawing_order: 0,
-            kind: LayerKindValue {
-                raw: 1,
-                classification: "pixel",
-            },
-            visible: true,
-            opacity: OpacityValue {
-                raw: 256,
-                normalized: 1.0,
-            },
-            blend_mode: BlendModeValue {
-                raw: 0,
-                name: Some("normal"),
-            },
-            folder: false,
-            children_count: 0,
-        }
-    }
 
     #[test]
     fn visibility_and_folder_use_bit_zero() {
@@ -342,12 +413,58 @@ mod tests {
     }
 
     #[test]
-    fn layer_cursor_paginates_without_exposing_paths() {
-        let layers = vec![synthetic_layer("one"), synthetic_layer("two")];
-        let (page, next) = paginate_layers(layers, Some("offset:1"), 1).expect("page");
+    fn layer_page_stops_after_one_lookahead_without_materializing_a_deep_tree() {
+        let total = 10_000_i64;
+        let (page, next) = walk_preorder_page(
+            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            0,
+            1,
+            |node, _| Ok(node.layer_id),
+            |node, child_index| Ok((child_index == 0 && node.layer_id + 1 < total).then_some(node.layer_id + 1)),
+        )
+        .expect("early page");
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0].id, "two");
-        assert_eq!(next, None);
+        assert_eq!(page[0], 0);
+        assert_eq!(next.as_deref(), Some("offset:1"));
+    }
+
+    #[test]
+    fn generated_deep_tree_is_rejected_without_recursive_stack_growth() {
+        let total = i64::from(MAX_LAYER_DEPTH) + 2;
+        let error = walk_preorder_page(
+            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            0,
+            500,
+            |node, _| Ok(node.layer_id),
+            |node, child_index| Ok((child_index == 0 && node.layer_id + 1 < total).then_some(node.layer_id + 1)),
+        )
+        .expect_err("deep tree must be bounded");
+        assert_eq!(error.code, "LAYER_DEPTH_EXCEEDED");
+    }
+
+    #[test]
+    fn generated_wide_tree_is_rejected_at_the_layer_visit_limit() {
+        let error = walk_preorder_page(
+            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
+            MAX_LAYER_VISITS,
+            1,
+            |node, _| Ok(node.layer_id),
+            |node, child_index| {
+                let maximum = usize::try_from(MAX_LAYER_VISITS).expect("limit fits usize");
+                Ok((node.layer_id == 0 && child_index < maximum)
+                    .then(|| i64::try_from(child_index + 1).expect("child fits i64")))
+            },
+        )
+        .expect_err("wide tree must be bounded");
+        assert_eq!(error.code, "LAYER_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn thumbnail_payload_reserves_json_and_mcp_envelope_before_encoding() {
+        assert!(encode_thumbnail_payload(&vec![0_u8; 384], 1_024).is_ok());
+        let error = encode_thumbnail_payload(&vec![0_u8; 385], 1_024)
+            .expect_err("base64 payload must leave the fixed envelope budget");
+        assert_eq!(error.code, "OUTPUT_LIMIT_EXCEEDED");
     }
 
 }

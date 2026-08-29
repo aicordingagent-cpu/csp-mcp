@@ -1,7 +1,8 @@
 use crate::{
     contract::{
         BlendModeValue, CliRequest, CliResponse, InspectResult, LayerItem, LayerKindValue,
-        OpacityValue, Operation, RequestLimits, ThumbnailResult, ToolResult,
+        OpacityValue, Operation, RequestLimits, ThumbnailResult, ToolResult, MAX_CURSOR_BYTES,
+        MAX_PATH_BYTES,
     },
     error::CspError,
     parser::{execute_request, response_within_output_limit, ClipfileAdapter, ParserAdapter},
@@ -22,6 +23,9 @@ static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 struct FixtureAdapter;
 
 #[derive(Default)]
+struct ThumbnailFixtureAdapter;
+
+#[derive(Default)]
 struct SlowAdapter;
 
 impl ParserAdapter for FixtureAdapter {
@@ -35,8 +39,28 @@ impl ParserAdapter for FixtureAdapter {
         })
     }
 
-    fn list_layers(&self, _input: &ValidatedInput) -> Result<Vec<LayerItem>, CspError> {
-        Ok(vec![synthetic_layer("one"), synthetic_layer("two")])
+    fn list_layers(
+        &self,
+        _input: &ValidatedInput,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
+        let layers = vec![synthetic_layer("one"), synthetic_layer("two")];
+        let offset = cursor
+            .map(|value| {
+                value
+                    .strip_prefix("offset:")
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .ok_or_else(CspError::invalid_cursor)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        if offset > layers.len() {
+            return Err(CspError::invalid_cursor());
+        }
+        let end = offset.saturating_add(limit).min(layers.len());
+        let next = (end < layers.len()).then(|| format!("offset:{end}"));
+        Ok((layers.into_iter().skip(offset).take(end - offset).collect(), next))
     }
 
     fn get_thumbnail(&self, _input: &ValidatedInput) -> Result<ThumbnailResult, CspError> {
@@ -48,6 +72,36 @@ impl ParserAdapter for FixtureAdapter {
             bytes: None,
             width: None,
             height: None,
+            data_base64: None,
+        })
+    }
+}
+
+impl ParserAdapter for ThumbnailFixtureAdapter {
+    fn inspect(&self, input: &ValidatedInput) -> Result<InspectResult, CspError> {
+        FixtureAdapter.inspect(input)
+    }
+
+    fn list_layers(
+        &self,
+        input: &ValidatedInput,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
+        FixtureAdapter.list_layers(input, cursor, limit)
+    }
+
+    fn get_thumbnail(&self, _input: &ValidatedInput) -> Result<ThumbnailResult, CspError> {
+        Ok(ThumbnailResult {
+            available: true,
+            source: "saved_canvas_preview",
+            cache_key: Some("4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6".to_owned()),
+            mime_type: Some("image/png"),
+            bytes: Some(8),
+            width: Some(16),
+            height: Some(8),
+            // 実画像ではない PNG signature mock。fixture は実データを含まない。
+            data_base64: Some("iVBORw0KGgo=".to_owned()),
         })
     }
 }
@@ -58,8 +112,13 @@ impl ParserAdapter for SlowAdapter {
         FixtureAdapter.inspect(_input)
     }
 
-    fn list_layers(&self, input: &ValidatedInput) -> Result<Vec<LayerItem>, CspError> {
-        FixtureAdapter.list_layers(input)
+    fn list_layers(
+        &self,
+        input: &ValidatedInput,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
+        FixtureAdapter.list_layers(input, cursor, limit)
     }
 
     fn get_thumbnail(&self, input: &ValidatedInput) -> Result<ThumbnailResult, CspError> {
@@ -148,7 +207,13 @@ fn rust_accepts_shared_request_contract_fixtures() {
 #[test]
 fn rust_accepts_shared_response_contract_fixtures() {
     let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for fixture in ["response-inspect.json", "response-layers.json", "response-error.json"] {
+    for fixture in [
+        "response-inspect.json",
+        "response-layers.json",
+        "response-thumbnail-available.json",
+        "response-thumbnail-unavailable.json",
+        "response-error.json",
+    ] {
         let value: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
                 .expect("fixture"),
@@ -156,6 +221,20 @@ fn rust_accepts_shared_response_contract_fixtures() {
         .expect("response JSON");
         assert_eq!(value["schema_version"], "1.0");
         assert!(value["ok"].is_boolean());
+        if fixture == "response-thumbnail-available.json" {
+            assert_eq!(value["result"]["operation"], "get_thumbnail");
+            assert_eq!(value["result"]["available"], true);
+            assert!(value["result"]["cache_key"].is_string());
+            assert_eq!(value["result"]["mime_type"], "image/png");
+            assert!(value["result"]["data_base64"].is_string());
+        }
+        if fixture == "response-thumbnail-unavailable.json" {
+            assert_eq!(value["result"]["operation"], "get_thumbnail");
+            assert_eq!(value["result"]["available"], false);
+            assert!(value["result"]["cache_key"].is_null());
+            assert!(value["result"]["mime_type"].is_null());
+            assert!(value["result"]["data_base64"].is_null());
+        }
     }
 }
 
@@ -247,6 +326,29 @@ fn inspection_keeps_the_source_bytes_and_does_not_create_a_cache() {
 }
 
 #[test]
+fn unavailable_preview_does_not_create_an_empty_cache_root() {
+    let (request, _document, cache_root) = synthetic_request(Operation::GetThumbnail);
+    let response = execute_request(request, Arc::new(FixtureAdapter));
+    assert!(response.is_ok());
+    assert!(!cache_root.exists(), "cache root must remain absent until a preview is saved");
+}
+
+#[test]
+fn available_preview_payload_is_returned_in_the_bounded_cli_response() {
+    let (request, _document, cache_root) = synthetic_request(Operation::GetThumbnail);
+    let response = execute_request(request, Arc::new(ThumbnailFixtureAdapter));
+    let CliResponse::Success(success) = &response else {
+        panic!("thumbnail fixture must return success");
+    };
+    let ToolResult::GetThumbnail(result) = &success.result else {
+        panic!("thumbnail result expected");
+    };
+    assert_eq!(result.data_base64.as_deref(), Some("iVBORw0KGgo="));
+    assert!(response_within_output_limit(response, 1_024).is_ok());
+    assert!(!cache_root.exists(), "mock payload must not need a cache pathname read");
+}
+
+#[test]
 fn oversized_success_response_becomes_a_structured_error() {
     let response = CliResponse::success(ToolResult::ListLayers {
         items: vec![LayerItem {
@@ -259,6 +361,17 @@ fn oversized_success_response_becomes_a_structured_error() {
         error_code(&response_within_output_limit(response, 1_024)),
         Some("OUTPUT_LIMIT_EXCEEDED")
     );
+}
+
+#[test]
+fn path_and_cursor_lengths_are_bounded_before_filesystem_access() {
+    let (mut path_request, _document, _cache_root) = synthetic_request(Operation::Inspect);
+    path_request.path = "x".repeat(MAX_PATH_BYTES + 1);
+    assert_eq!(path_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
+
+    let (mut cursor_request, _document, _cache_root) = synthetic_request(Operation::ListLayers);
+    cursor_request.cursor = Some("x".repeat(MAX_CURSOR_BYTES + 1));
+    assert_eq!(cursor_request.validate_protocol().unwrap_err().code, "INVALID_REQUEST");
 }
 
 #[cfg(unix)]

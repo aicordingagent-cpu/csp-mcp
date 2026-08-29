@@ -10,7 +10,7 @@ Rust CLI は request ごとに次を順に確認する。
 2. allowed root と文書 path を canonicalize し、解決後の文書が allowed root 内にあること。これにより symlink escape を拒否する。
 3. POSIX では `O_NOFOLLOW` を伴う directory capability から原本を開き、検査済み file descriptor を parser まで引き渡す。検査後に pathname を再 open しないため、symlink/rename 差替えは fail-closed になる。
 4. 通常ファイル、`.clip` 拡張子、`CSFCHUNK` magic、ファイルサイズ上限を満たすこと。
-5. parser の database/preview 上限、処理 timeout、CLI stdout と MCP image payload の出力上限を満たすこと。
+5. path/cursor 長、parser の database/preview 上限、レイヤー走査数・深さ、処理 timeout、CLI stdout と MCP image payload（base64/JSON overhead を含む）の出力上限を満たすこと。
 
 エラーは schema version `1.0` の code/message/retryable だけを返す。OS エラー、絶対 path、文書内容、parser の生エラーを response や stderr に転記しない。
 
@@ -18,7 +18,7 @@ Rust CLI は request ごとに次を順に確認する。
 
 原本を開く経路は検査済み read-only file descriptor の複製だけであり、Rust parser の `write` feature は Cargo の dependency 設定で有効化しない。サムネイル tool が成功したときだけ、既に保存されている `CanvasPreview` PNG を SHA-256 名の cache へ抽出する。
 
-cache root は設定値で明示し、存在する祖先だけを canonicalize してから、`O_NOFOLLOW` の directory capability を一成分ずつ辿る。原本文書の親 capability を検出した時点で拒否するため、原本隣接の未存在 cache directory は作成しない。cache 内では固定した directory capability に対して content address 名を `create_new` し、既存ファイルは symlink 非追従と hash 一致を確認する。原本の隣接先、利用者指定の任意相対パス、文書内パスへは出力しない。
+cache root は設定値で明示し、検証時は nearest existing ancestor の canonical path で原本親配下を拒否するだけに留める。preview が検証され保存される直前まで cache root も directory capability も作成しない。保存時は固定した directory capability を一成分ずつ `O_NOFOLLOW` で辿り、原本文書の親 capability を検出した時点で拒否するため、原本隣接の未存在 cache directory は作成しない。cache 内では content address 名を `create_new` し、既存ファイルは symlink 非追従と hash 一致を確認する。Node.js 標準 API には固定した parent directory FD に対する `openat` 相当がないため、TypeScript は cache を pathname で再 open しない。代わりに Rust CLI が検証済み文書 FD から得た preview bytes を上限付き canonical base64 で直接返し、TypeScript は PNG magic と content address を照合して MCP image に変換する。cache の絶対 path や resource path は response に含めない。原本の隣接先、利用者指定の任意相対パス、文書内パスへは出力しない。
 
 ## 依存境界
 

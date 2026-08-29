@@ -1,13 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { createHash } from "node:crypto";
 import { z } from "zod";
-import { invokeCli, readCachedThumbnail } from "./cli.js";
+import { invokeCli } from "./cli.js";
 import type { ServerConfig } from "./config.js";
-import { createRequest, CliProtocolError, type Operation } from "./protocol.js";
+import { createRequest, CliProtocolError, type Operation, type ThumbnailAvailableResult } from "./protocol.js";
 
 type ToolResponse = {
   content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
   isError?: boolean;
 };
+
+const MAX_DOCUMENT_PATH_CHARS = 4_096;
+const MAX_CURSOR_CHARS = 256;
 
 export function createServer(config: ServerConfig): McpServer {
   const server = new McpServer({
@@ -20,7 +24,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "CSP 文書を検査",
       description: "許可済み .clip 文書を read-only parser で検査します。原本は変更しません。",
-      inputSchema: { path: z.string().min(1) },
+      inputSchema: { path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS) },
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeTextTool("inspect", documentPath, config),
   );
@@ -30,8 +34,8 @@ export function createServer(config: ServerConfig): McpServer {
       title: "CSP レイヤーを一覧",
       description: "許可済み .clip 文書の検証済みレイヤーツリーをページ単位で返します。原本は変更しません。",
       inputSchema: {
-        path: z.string().min(1),
-        cursor: z.string().min(1).optional(),
+        path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS),
+        cursor: z.string().min(1).max(MAX_CURSOR_CHARS).optional(),
         limit: z.number().int().min(1).max(500).optional(),
       },
     },
@@ -43,7 +47,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "保存済み CSP サムネイルを取得",
       description: "新規レンダリングを行わず、文書に保存済みの CanvasPreview だけを content-addressed cache 経由で返します。",
-      inputSchema: { path: z.string().min(1) },
+      inputSchema: { path: z.string().min(1).max(MAX_DOCUMENT_PATH_CHARS) },
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeThumbnailTool(documentPath, config),
   );
@@ -60,9 +64,9 @@ async function executeTextTool(
   try {
     const response = await invokeCli(createRequest(operation, documentPath, config, options), config);
     if (!response.ok) return errorResponse(response.error.code, response.error.message, response.error.retryable);
-    return {
+    return responseWithinMcpOutputLimit({
       content: [{ type: "text", text: JSON.stringify(response) }],
-    };
+    }, config.maxOutputBytes);
   } catch (error) {
     return protocolErrorResponse(error);
   }
@@ -77,20 +81,36 @@ async function executeThumbnailTool(documentPath: string, config: ServerConfig):
       return errorResponse("INVALID_CLI_OUTPUT", "The parser CLI returned an invalid thumbnail response.", false);
     }
     if (!result.available) {
-      return { content: [{ type: "text", text: JSON.stringify(response) }] };
+      return responseWithinMcpOutputLimit({ content: [{ type: "text", text: JSON.stringify(response) }] }, config.maxOutputBytes);
     }
-    if (typeof result.cache_key !== "string" || result.mime_type !== "image/png") {
+    if (typeof result.cache_key !== "string" || result.mime_type !== "image/png" || typeof result.data_base64 !== "string") {
       return errorResponse("INVALID_CLI_OUTPUT", "The parser CLI returned an invalid thumbnail response.", false);
     }
-    const thumbnail = await readCachedThumbnail(config.cacheDir, result.cache_key, config.maxOutputBytes);
-    return {
+    validateThumbnailPayload(result);
+    // CLI response の payload を使う。cache の pathname を Node 側で再解決・再 open しない。
+    const { data_base64: _payload, ...metadata } = result;
+    return responseWithinMcpOutputLimit({
       content: [
-        { type: "image", data: thumbnail.toString("base64"), mimeType: "image/png" },
-        { type: "text", text: JSON.stringify(response) },
+        { type: "image", data: result.data_base64, mimeType: "image/png" },
+        { type: "text", text: JSON.stringify({ schema_version: response.schema_version, ok: true, result: metadata }) },
       ],
-    };
+    }, config.maxOutputBytes);
   } catch (error) {
     return protocolErrorResponse(error);
+  }
+}
+
+/** CLI が渡した preview bytes と content address を照合してから MCP image に渡す。 */
+export function validateThumbnailPayload(result: ThumbnailAvailableResult): void {
+  const thumbnail = Buffer.from(result.data_base64, "base64");
+  if (thumbnail.length !== result.bytes) {
+    throw new CliProtocolError("CACHE_INTEGRITY_FAILED", "The saved thumbnail length did not match its metadata.");
+  }
+  if (!thumbnail.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    throw new CliProtocolError("INVALID_THUMBNAIL", "The saved CanvasPreview is not a PNG thumbnail.");
+  }
+  if (createHash("sha256").update(thumbnail).digest("hex") !== result.cache_key) {
+    throw new CliProtocolError("CACHE_INTEGRITY_FAILED", "The saved thumbnail did not match its content address.");
   }
 }
 
@@ -108,6 +128,12 @@ function errorResponse(code: string, message: string, retryable: boolean): ToolR
       },
     ],
   };
+}
+
+/** base64/image/content JSON を含む実際の MCP tool payload を上限内に閉じる。 */
+export function responseWithinMcpOutputLimit(response: ToolResponse, maxOutputBytes: number): ToolResponse {
+  if (Buffer.byteLength(JSON.stringify(response), "utf8") <= maxOutputBytes) return response;
+  return errorResponse("OUTPUT_LIMIT_EXCEEDED", "The MCP tool response exceeds the configured output limit.", false);
 }
 
 function protocolErrorResponse(error: unknown): ToolResponse {

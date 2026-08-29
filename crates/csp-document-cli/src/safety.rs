@@ -131,16 +131,38 @@ mod descriptors {
 
     #[derive(Debug)]
     pub(super) struct CacheCapability {
-        root: DirectoryCapability,
+        root_path: PathBuf,
+        document_parent: DirectoryIdentity,
     }
 
     impl CacheCapability {
         pub(super) fn store_thumbnail(&self, bytes: &[u8]) -> Result<String, CspError> {
-            // thumbnails は実際に保存する時点まで作らない。
-            let thumbnails = self
-                .root
+            self.store_thumbnail_with_after_open(bytes, || {})
+        }
+
+        #[cfg(test)]
+        fn store_thumbnail_after_open(
+            &self,
+            bytes: &[u8],
+            after_thumbnail_directory_open: impl FnOnce(),
+        ) -> Result<String, CspError> {
+            self.store_thumbnail_with_after_open(bytes, after_thumbnail_directory_open)
+        }
+
+        /// final file は、固定済み thumbnails directory FD に対してだけ開く。
+        fn store_thumbnail_with_after_open(
+            &self,
+            bytes: &[u8],
+            after_thumbnail_directory_open: impl FnOnce(),
+        ) -> Result<String, CspError> {
+            // cache root / thumbnails は preview の検証後、保存直前まで作らない。
+            let root = open_or_create_cache_directory(&self.root_path, self.document_parent)
+                .map_err(|_| CspError::cache_write_failed())?;
+            let thumbnails = root
                 .create_or_open_child(OsStr::new("thumbnails"))
                 .map_err(|_| CspError::cache_write_failed())?;
+            // テストではここで pathname を差替えても、以後は thumbnails.fd だけを使う。
+            after_thumbnail_directory_open();
             let cache_key = content_address(bytes);
             let file_name = format!("{cache_key}.png");
 
@@ -206,7 +228,15 @@ mod descriptors {
             request
                 .cache_dir
                 .as_deref()
-                .map(|raw| open_safe_cache_directory(raw, document_parent.identity))
+                .map(|raw| {
+                    prepare_cache_directory(
+                        raw,
+                        document_parent.identity,
+                        canonical_document
+                            .parent()
+                            .ok_or_else(CspError::path_not_found)?,
+                    )
+                })
                 .transpose()?
         } else {
             None
@@ -280,18 +310,34 @@ mod descriptors {
             .collect()
     }
 
-    fn open_safe_cache_directory(
+    fn prepare_cache_directory(
         raw_cache_root: &str,
         document_parent: DirectoryIdentity,
+        document_parent_path: &Path,
     ) -> Result<CacheCapability, CspError> {
         // 存在する祖先だけを canonicalize し、未存在の cache 子は後段で capability 経由作成する。
-        // これにより macOS の /var -> /private/var のような入口 symlink を正規化しても、
+        // これにより macOS のシステム入口 symlink を正規化しても、
         // 原本隣接かどうかの判定より先に cache ディレクトリを作らない。
         let cache_root = canonicalize_existing_ancestor(Path::new(raw_cache_root))?;
         let components = absolute_components(&cache_root)?;
         if components.is_empty() {
             return Err(CspError::invalid_cache_directory());
         }
+        if cache_root.starts_with(document_parent_path) {
+            return Err(CspError::adjacent_cache_directory());
+        }
+        Ok(CacheCapability {
+            root_path: cache_root,
+            document_parent,
+        })
+    }
+
+    /// 保存直前だけ作成する。各 component は固定済み親 FD から no-follow で開く。
+    fn open_or_create_cache_directory(
+        cache_root: &Path,
+        document_parent: DirectoryIdentity,
+    ) -> Result<DirectoryCapability, CspError> {
+        let components = absolute_components(cache_root)?;
         let root_fd = open("/", directory_flags(), Mode::empty())
             .map_err(|_| CspError::invalid_cache_directory())?;
         let mut current = DirectoryCapability::from_fd(root_fd)?;
@@ -305,7 +351,7 @@ mod descriptors {
                 return Err(CspError::adjacent_cache_directory());
             }
         }
-        Ok(CacheCapability { root: current })
+        Ok(current)
     }
 
     fn canonicalize_existing_ancestor(raw: &Path) -> Result<PathBuf, CspError> {
@@ -463,12 +509,13 @@ mod descriptors {
         }
 
         #[test]
-        fn cache_write_uses_held_directory_capability_after_pathname_replacement() {
+        fn cache_path_replacement_before_delayed_open_fails_closed() {
             let base = temporary_directory("cache-race");
             let allowed = base.join("allowed");
             let cache = base.join("cache");
             let replacement = base.join("replacement");
             fs::create_dir_all(&allowed).expect("allowed");
+            fs::create_dir_all(&cache).expect("cache");
             fs::create_dir_all(&replacement).expect("replacement");
             let document = allowed.join("test.clip");
             fs::write(&document, b"CSFCHUNKfixture").expect("document");
@@ -477,9 +524,77 @@ mod descriptors {
             let held_cache = base.join("cache-held");
             fs::rename(&cache, &held_cache).expect("move cache after validation");
             symlink(&replacement, &cache).expect("replace cache pathname with symlink");
-            let key = input.store_thumbnail(b"synthetic-preview").expect("cache via held descriptor");
-            assert!(held_cache.join("thumbnails").join(format!("{key}.png")).is_file());
-            assert!(!replacement.join("thumbnails").join(format!("{key}.png")).exists());
+            let error = input
+                .store_thumbnail(b"synthetic-preview")
+                .expect_err("delayed open must reject replacement symlink");
+            assert_eq!(error.code, "CACHE_WRITE_FAILED");
+            assert!(!held_cache.join("thumbnails").exists());
+            assert!(!replacement.join("thumbnails").exists());
+        }
+
+        #[test]
+        fn thumbnail_parent_replacement_before_capability_open_fails_closed() {
+            let base = temporary_directory("thumbnail-parent-reject");
+            let allowed = base.join("allowed");
+            let cache = base.join("cache");
+            let replacement = base.join("replacement");
+            fs::create_dir_all(&allowed).expect("allowed");
+            fs::create_dir_all(cache.join("thumbnails")).expect("thumbnails");
+            fs::create_dir_all(&replacement).expect("replacement");
+            let document = allowed.join("test.clip");
+            fs::write(&document, b"CSFCHUNKfixture").expect("document");
+            let input = validate_input_unix(&request(Operation::GetThumbnail, &document, &allowed, &cache))
+                .expect("validated input");
+            let thumbnail_path = cache.join("thumbnails");
+            fs::rename(&thumbnail_path, cache.join("thumbnails-held")).expect("move original thumbnails");
+            symlink(&replacement, &thumbnail_path).expect("replace thumbnails pathname");
+            let cache_key = content_address(b"synthetic-preview");
+
+            let error = input
+                .store_thumbnail(b"synthetic-preview")
+                .expect_err("replacement parent must fail before a directory FD is opened");
+            assert_eq!(error.code, "CACHE_WRITE_FAILED");
+            assert!(
+                !replacement.join(format!("{cache_key}.png")).exists(),
+                "replacement directory must not receive a cache write"
+            );
+        }
+
+        #[test]
+        fn thumbnail_parent_replacement_after_capability_open_keeps_writes_outside_the_replacement() {
+            let base = temporary_directory("thumbnail-parent-race");
+            let allowed = base.join("allowed");
+            let cache = base.join("cache");
+            let replacement = base.join("replacement");
+            fs::create_dir_all(&allowed).expect("allowed");
+            fs::create_dir_all(cache.join("thumbnails")).expect("thumbnails");
+            fs::create_dir_all(&replacement).expect("replacement");
+            let document = allowed.join("test.clip");
+            fs::write(&document, b"CSFCHUNKfixture").expect("document");
+            let input = validate_input_unix(&request(Operation::GetThumbnail, &document, &allowed, &cache))
+                .expect("validated input");
+            let thumbnail_path = cache.join("thumbnails");
+            let held_thumbnail_path = cache.join("thumbnails-held");
+            let bytes = b"synthetic-preview";
+            let expected_key = content_address(bytes);
+
+            let cache_capability = input.cache.as_ref().expect("cache capability");
+            let cache_key = cache_capability
+                .store_thumbnail_after_open(bytes, || {
+                    fs::rename(&thumbnail_path, &held_thumbnail_path).expect("move original thumbnails");
+                    symlink(&replacement, &thumbnail_path).expect("replace thumbnails pathname");
+                })
+                .expect("fixed thumbnail directory FD accepts the original directory");
+
+            assert_eq!(cache_key, expected_key);
+            assert_eq!(
+                fs::read(held_thumbnail_path.join(format!("{cache_key}.png"))).expect("held cache output"),
+                bytes,
+            );
+            assert!(
+                !replacement.join(format!("{cache_key}.png")).exists(),
+                "replacement directory must not receive the cache write"
+            );
         }
     }
 }

@@ -7,6 +7,9 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_LAYER_LIMIT: usize = 100;
 pub const MAX_LAYER_LIMIT: usize = 500;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
+pub const MAX_PATH_BYTES: usize = 4 * 1024;
+pub const MAX_CURSOR_BYTES: usize = 256;
+pub const MAX_ALLOWED_ROOTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +42,11 @@ pub struct CliRequest {
 
 impl CliRequest {
     pub fn validate_protocol(&self) -> Result<(), CspError> {
-        if self.schema_version != SCHEMA_VERSION || self.path.trim().is_empty() {
+        if self.schema_version != SCHEMA_VERSION
+            || self.path.trim().is_empty()
+            || self.path.len() > MAX_PATH_BYTES
+            || self.allowed_roots.len() > MAX_ALLOWED_ROOTS
+        {
             return Err(CspError::invalid_request());
         }
         if self.allowed_roots.is_empty() {
@@ -48,7 +55,7 @@ impl CliRequest {
         if self
             .allowed_roots
             .iter()
-            .any(|allowed_root| allowed_root.trim().is_empty())
+            .any(|allowed_root| allowed_root.trim().is_empty() || allowed_root.len() > MAX_PATH_BYTES)
         {
             return Err(CspError::invalid_allowed_root());
         }
@@ -60,6 +67,14 @@ impl CliRequest {
         }
         if let Some(limit) = self.limit
             && !(1..=MAX_LAYER_LIMIT).contains(&limit)
+        {
+            return Err(CspError::invalid_request());
+        }
+        if self.cursor.as_deref().is_some_and(|cursor| cursor.len() > MAX_CURSOR_BYTES)
+            || self
+                .cache_dir
+                .as_deref()
+                .is_some_and(|cache_dir| cache_dir.len() > MAX_PATH_BYTES)
         {
             return Err(CspError::invalid_request());
         }
@@ -147,6 +162,8 @@ pub struct ThumbnailResult {
     pub bytes: Option<usize>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// cache を pathname で再読出ししないため、検証済み preview bytes を直接符号化する。
+    pub data_base64: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

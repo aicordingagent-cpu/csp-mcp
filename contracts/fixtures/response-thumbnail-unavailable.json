@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "ok": true,
+  "result": {
+    "operation": "get_thumbnail",
+    "available": false,
+    "source": "saved_canvas_preview",
+    "cache_key": null,
+    "mime_type": null,
+    "bytes": null,
+    "width": null,
+    "height": null,
+    "data_base64": null
+  }
+}
