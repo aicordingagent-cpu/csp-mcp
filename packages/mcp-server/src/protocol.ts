@@ -1,6 +1,8 @@
 import type { ServerConfig } from "./config.js";
 
 export const SCHEMA_VERSION = "1.0" as const;
+/** Rust と JSON Schema が共有する JavaScript safe integer 境界。 */
+export const MAX_JSON_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 /** JSON Schema の maxLength と揃える Unicode code point 上限。 */
 export const MAX_PATH_CODE_POINTS = 1_024;
 export const MAX_PATH_BYTES = 4 * 1024;
@@ -286,7 +288,7 @@ function isThumbnailResult(value: Record<string, unknown>): boolean {
 function isCanonicalBase64(value: unknown, expectedBytes: number): value is string {
   if (typeof value !== "string") return false;
   const encodedLength = Math.ceil(expectedBytes / 3) * 4;
-  if (!Number.isSafeInteger(encodedLength) || value.length !== encodedLength) return false;
+  if (!isJsonSafeInteger(encodedLength) || value.length !== encodedLength) return false;
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
   const decoded = Buffer.from(value, "base64");
   return decoded.length === expectedBytes && decoded.toString("base64") === value;
@@ -317,7 +319,11 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
   return Object.keys(value).every((key) => keys.includes(key));
 }
 
-function isInteger(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value); }
+/** 公開 JSON number は Rust/Schema と同じ ±(2^53-1) のみを受理する。 */
+function isJsonSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= -MAX_JSON_SAFE_INTEGER && value <= MAX_JSON_SAFE_INTEGER;
+}
+function isInteger(value: unknown): value is number { return isJsonSafeInteger(value); }
 function isNonNegativeInteger(value: unknown): value is number { return isInteger(value) && value >= 0; }
 function isBoundedInteger(value: unknown, minimum: number, maximum: number): value is number {
   return isInteger(value) && value >= minimum && value <= maximum;

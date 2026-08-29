@@ -2,7 +2,7 @@ use crate::{
     contract::{
         BlendModeValue, CliRequest, CliResponse, InspectResult, LayerItem, LayerKindValue,
         OpacityValue, Operation, RequestLimits, ThumbnailResult, ToolResult, MAX_CURSOR_BYTES,
-        MAX_CURSOR_CODE_POINTS, MAX_PATH_BYTES, MAX_PATH_CODE_POINTS,
+        MAX_CURSOR_CODE_POINTS, MAX_JSON_SAFE_INTEGER, MAX_PATH_BYTES, MAX_PATH_CODE_POINTS,
     },
     error::CspError,
     parser::{execute_request, response_within_output_limit, ClipfileAdapter, ParserAdapter},
@@ -453,6 +453,89 @@ fn oversized_success_response_becomes_a_structured_error() {
     assert_eq!(
         error_code(&response_within_output_limit(response, 1_024)),
         Some("OUTPUT_LIMIT_EXCEEDED")
+    );
+}
+
+#[test]
+fn stdout_limit_counts_the_single_println_newline_byte() {
+    let response = CliResponse::success(ToolResult::Inspect(InspectResult {
+        format: "clip",
+        file_size_bytes: 1,
+        container_format_version: 1,
+        external_chunk_count: 0,
+        database_payload_bytes: 0,
+    }));
+    let json_bytes = serde_json::to_vec(&response).expect("synthetic response must serialize");
+
+    assert_eq!(
+        error_code(&response_within_output_limit(response.clone(), json_bytes.len())),
+        Some("OUTPUT_LIMIT_EXCEEDED"),
+        "println! adds one newline byte after the JSON body",
+    );
+    assert!(
+        response_within_output_limit(response, json_bytes.len() + 1).is_ok(),
+        "JSON plus the newline exactly at the limit is accepted",
+    );
+}
+
+#[test]
+fn rust_response_numbers_fail_closed_outside_the_javascript_safe_integer_range() {
+    let maximum = MAX_JSON_SAFE_INTEGER;
+    let valid = CliResponse::success(ToolResult::Inspect(InspectResult {
+        format: "clip",
+        file_size_bytes: maximum,
+        container_format_version: maximum,
+        external_chunk_count: maximum,
+        database_payload_bytes: maximum,
+    }));
+    assert!(valid.validate_json_safe_integers().is_ok());
+
+    let invalid = CliResponse::success(ToolResult::Inspect(InspectResult {
+        format: "clip",
+        file_size_bytes: maximum + 1,
+        container_format_version: 0,
+        external_chunk_count: 0,
+        database_payload_bytes: 0,
+    }));
+    assert_eq!(
+        error_code(&response_within_output_limit(invalid, 1_048_576)),
+        Some("PARSER_VALIDATION_FAILED"),
+    );
+
+    let signed_maximum = i64::try_from(maximum).expect("safe integer fits i64");
+    let valid_layer = CliResponse::success(ToolResult::ListLayers {
+        items: vec![LayerItem {
+            kind: LayerKindValue {
+                raw: -signed_maximum,
+                classification: "synthetic",
+            },
+            opacity: OpacityValue {
+                raw: signed_maximum,
+                normalized: 1.0,
+            },
+            blend_mode: BlendModeValue {
+                raw: signed_maximum,
+                name: None,
+            },
+            ..synthetic_layer("safe")
+        }],
+        next_cursor: None,
+    });
+    assert!(valid_layer.validate_json_safe_integers().is_ok());
+
+    let invalid_layer = CliResponse::success(ToolResult::ListLayers {
+        items: vec![LayerItem {
+            kind: LayerKindValue {
+                raw: signed_maximum + 1,
+                classification: "synthetic",
+            },
+            ..synthetic_layer("unsafe")
+        }],
+        next_cursor: None,
+    });
+    assert_eq!(
+        error_code(&response_within_output_limit(invalid_layer, 1_048_576)),
+        Some("PARSER_VALIDATION_FAILED"),
     );
 }
 

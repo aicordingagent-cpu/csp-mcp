@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -125,9 +125,23 @@ test("MCP 公開 Schema と実呼出しは共有 Unicode/blank 境界を一致�
 
   await withMcpClient(config, async (client) => {
     const tools = (await client.listTools()).tools;
+    assert.deepEqual(
+      tools.map((tool) => tool.name).sort(),
+      ["csp_get_thumbnail", "csp_inspect_document", "csp_list_layers"],
+      "公開 tool は3件だけで、意図しない第四 tool を公開してはならない",
+    );
     const inspectTool = tools.find((tool) => tool.name === "csp_inspect_document");
     const listTool = tools.find((tool) => tool.name === "csp_list_layers");
-    assert.ok(inspectTool && listTool, "all public tools must be listed");
+    const thumbnailTool = tools.find((tool) => tool.name === "csp_get_thumbnail");
+    assert.ok(inspectTool && listTool && thumbnailTool, "all public tools must be listed");
+
+    for (const tool of [inspectTool, listTool, thumbnailTool]) {
+      assert.equal(
+        (tool.inputSchema as Record<string, unknown>).additionalProperties,
+        false,
+        tool.name + " must publish a closed input schema",
+      );
+    }
 
     const inspectPathSchema = inspectTool.inputSchema.properties?.path as Record<string, unknown>;
     const listPathSchema = listTool.inputSchema.properties?.path as Record<string, unknown>;
@@ -181,4 +195,44 @@ test("MCP 公開 Schema と実呼出しは共有 Unicode/blank 境界を一致�
       assert.equal(JSON.parse(textContent(result)).error.code, "PATH_MUST_BE_ABSOLUTE");
     }
   });
+});
+
+test("MCP は未知 field と別 operation field を CLI 起動前に拒否する", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "csp-document-mcp-closed-input-"));
+  const invocationMarker = path.join(directory, "cli-invoked");
+  const cliPath = await createNodeFixture(
+    "closed-input-cli",
+    [
+      'import { writeFileSync } from "node:fs";',
+      `const marker = ${JSON.stringify(invocationMarker)};`,
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => {",
+      '  writeFileSync(marker, "invoked", "utf8");',
+      "  process.stdout.write(JSON.stringify({ schema_version: '1.0', ok: true, result: { operation: 'inspect', format: 'clip', file_size_bytes: 0, container_format_version: 0, external_chunk_count: 0, database_payload_bytes: 0 } }));",
+      "});",
+    ].join("\n"),
+  );
+  const config: ServerConfig = {
+    allowedRoots: ["/synthetic-allowed-root"],
+    cacheDir: "/synthetic-cache-root",
+    cliPath,
+    timeoutMs: 2_000,
+    maxFileBytes: 1_048_576,
+    maxOutputBytes: 1_048_576,
+  };
+
+  await withMcpClient(config, async (client) => {
+    for (const [name, tool, argumentsValue] of [
+      ["inspect cursor", "csp_inspect_document", { path: "document", cursor: "offset:0" }],
+      ["list cache_dir", "csp_list_layers", { path: "document", cache_dir: "/synthetic-cache-root" }],
+      ["thumbnail limit", "csp_get_thumbnail", { path: "document", limit: 1 }],
+      ["unknown field", "csp_inspect_document", { path: "document", unexpected: true }],
+    ] as const) {
+      const result = await client.callTool({ name: tool, arguments: argumentsValue });
+      assert.equal(result.isError, true, name + " must be rejected at the MCP entrance");
+      assert.match(textContent(result), /Input validation error/);
+    }
+  });
+
+  await assert.rejects(access(invocationMarker), "invalid MCP input must not spawn the CLI");
 });

@@ -47,6 +47,18 @@ const protocolCursorInputSchema = z.string()
     ],
   });
 
+/**
+ * raw shape は Zod が未知 field を strip し得る。公開 MCP 契約・実行時検証ともに
+ * closed object にして、別 operation の field も CLI 起動前に fail-close する。
+ */
+const inspectToolInputSchema = z.strictObject({ path: protocolPathInputSchema });
+const listLayersToolInputSchema = z.strictObject({
+  path: protocolPathInputSchema,
+  cursor: protocolCursorInputSchema.optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+const thumbnailToolInputSchema = z.strictObject({ path: protocolPathInputSchema });
+
 export function createServer(config: ServerConfig): McpServer {
   const server = new McpServer({
     name: "csp-document-mcp",
@@ -58,7 +70,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "CSP 文書を検査",
       description: "許可済み .clip 文書を read-only parser で検査します。原本は変更しません。",
-      inputSchema: { path: protocolPathInputSchema },
+      inputSchema: inspectToolInputSchema,
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeTextTool("inspect", documentPath, config),
   );
@@ -67,11 +79,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "CSP レイヤーを一覧",
       description: "許可済み .clip 文書の検証済みレイヤーツリーをページ単位で返します。原本は変更しません。",
-      inputSchema: {
-        path: protocolPathInputSchema,
-        cursor: protocolCursorInputSchema.optional(),
-        limit: z.number().int().min(1).max(500).optional(),
-      },
+      inputSchema: listLayersToolInputSchema,
     },
     async ({ path: documentPath, cursor, limit }): Promise<ToolResponse> =>
       executeTextTool("list_layers", documentPath, config, { cursor, limit }),
@@ -81,7 +89,7 @@ export function createServer(config: ServerConfig): McpServer {
     {
       title: "保存済み CSP サムネイルを取得",
       description: "新規レンダリングを行わず、文書に保存済みの CanvasPreview だけを content-addressed cache 経由で返します。",
-      inputSchema: { path: protocolPathInputSchema },
+      inputSchema: thumbnailToolInputSchema,
     },
     async ({ path: documentPath }): Promise<ToolResponse> => executeThumbnailTool(documentPath, config),
   );

@@ -4,6 +4,10 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub const SCHEMA_VERSION: &str = "1.0";
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// JSON を JavaScript で損失なく number として扱える最大の整数値。
+pub const MAX_JSON_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+/// JSON を JavaScript で損失なく number として扱える最小の整数値。
+pub const MIN_JSON_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
 pub const DEFAULT_LAYER_LIMIT: usize = 100;
 pub const MAX_LAYER_LIMIT: usize = 500;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
@@ -14,6 +18,16 @@ pub const MAX_PATH_BYTES: usize = 4 * 1024;
 pub const MAX_CURSOR_CODE_POINTS: usize = 64;
 pub const MAX_CURSOR_BYTES: usize = 256;
 pub const MAX_ALLOWED_ROOTS: usize = 32;
+
+#[must_use]
+pub const fn is_json_safe_u64(value: u64) -> bool {
+    value <= MAX_JSON_SAFE_INTEGER
+}
+
+#[must_use]
+pub const fn is_json_safe_i64(value: i64) -> bool {
+    value >= MIN_JSON_SAFE_INTEGER && value <= MAX_JSON_SAFE_INTEGER as i64
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -384,4 +398,66 @@ impl CliResponse {
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Success(_))
     }
+
+    /// 公開 JSON の数値を JavaScript safe integer 範囲へ閉じる。
+    ///
+    /// レイヤー ID は精度を失わない文字列契約であり、ClipfileAdapter は文字列化前に
+    /// 元の整数を検査する。ここでは JSON number として公開する全 field を検査する。
+    pub fn validate_json_safe_integers(&self) -> Result<(), CspError> {
+        let Self::Success(success) = self else {
+            return Ok(());
+        };
+        success.result.validate_json_safe_integers()
+    }
+}
+
+impl ToolResult {
+    fn validate_json_safe_integers(&self) -> Result<(), CspError> {
+        match self {
+            Self::Inspect(result) => {
+                for value in [
+                    result.file_size_bytes,
+                    result.container_format_version,
+                    result.external_chunk_count,
+                    result.database_payload_bytes,
+                ] {
+                    if !is_json_safe_u64(value) {
+                        return Err(CspError::parser_validation_failed());
+                    }
+                }
+            }
+            Self::ListLayers { items, .. } => {
+                for item in items {
+                    if !is_json_safe_u64(u64::from(item.depth))
+                        || !is_json_safe_u64(item.drawing_order)
+                        || !is_json_safe_usize(item.children_count)
+                        || !is_json_safe_i64(item.kind.raw)
+                        || !is_json_safe_i64(item.opacity.raw)
+                        || !item.opacity.normalized.is_finite()
+                        || !is_json_safe_i64(item.blend_mode.raw)
+                    {
+                        return Err(CspError::parser_validation_failed());
+                    }
+                }
+            }
+            Self::GetThumbnail(result) => {
+                for value in [
+                    result.bytes.map(|value| value as u128),
+                    result.width.map(|value| u128::from(value)),
+                    result.height.map(|value| u128::from(value)),
+                ] {
+                    if value.is_some_and(|value| value > u128::from(MAX_JSON_SAFE_INTEGER)) {
+                        return Err(CspError::parser_validation_failed());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_json_safe_usize(value: usize) -> bool {
+    u128::try_from(value)
+        .map(|value| value <= u128::from(MAX_JSON_SAFE_INTEGER))
+        .unwrap_or(false)
 }

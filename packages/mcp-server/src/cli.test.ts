@@ -157,3 +157,40 @@ test("stdout 上限到達時は stream を停止して子CLIを終了する", as
   );
   assert.deepEqual(child.signals, ["SIGTERM"]);
 });
+
+test("Node の stdout 上限は Rust println! の終端改行を含めて判定する", async () => {
+  const response = JSON.stringify({
+    schema_version: "1.0",
+    ok: true,
+    result: {
+      operation: "inspect",
+      format: "clip",
+      file_size_bytes: 0,
+      container_format_version: 0,
+      external_chunk_count: 0,
+      database_payload_bytes: 0,
+    },
+  });
+  const cliPath = await createNodeFixture(
+    "stdout-newline-boundary",
+    [
+      `const response = ${JSON.stringify(response + "\n")};`,
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => process.stdout.write(response));",
+    ].join("\n"),
+  );
+  const jsonOnlyBytes = Buffer.byteLength(response, "utf8");
+
+  await assert.rejects(
+    invokeCli(request, { ...config, cliPath, timeoutMs: 2_000, maxOutputBytes: jsonOnlyBytes }),
+    (error: unknown) => typeof error === "object" && error !== null && (error as { code?: string }).code === "OUTPUT_LIMIT_EXCEEDED",
+    "JSON body only is one byte too small because stdout contains a newline",
+  );
+  const accepted = await invokeCli(request, {
+    ...config,
+    cliPath,
+    timeoutMs: 2_000,
+    maxOutputBytes: jsonOnlyBytes + 1,
+  });
+  assert.equal(accepted.ok, true, "JSON plus newline exactly at the limit is accepted");
+});

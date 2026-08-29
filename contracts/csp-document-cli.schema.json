@@ -18,6 +18,12 @@
         "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
       }
     },
+    "jsonSafeNonNegativeInteger": {
+      "type": "integer", "minimum": 0, "maximum": 9007199254740991
+    },
+    "jsonSafeInteger": {
+      "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991
+    },
     "pathString": {
       "type": "string", "minLength": 1, "maxLength": 1024,
       "allOf": [
@@ -90,8 +96,8 @@
       "required": ["operation", "format", "file_size_bytes", "container_format_version", "external_chunk_count", "database_payload_bytes"],
       "properties": {
         "operation": { "const": "inspect" }, "format": { "const": "clip" },
-        "file_size_bytes": { "type": "integer", "minimum": 0 }, "container_format_version": { "type": "integer", "minimum": 0 },
-        "external_chunk_count": { "type": "integer", "minimum": 0 }, "database_payload_bytes": { "type": "integer", "minimum": 0 }
+        "file_size_bytes": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }, "container_format_version": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" },
+        "external_chunk_count": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }, "database_payload_bytes": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }
       }
     },
     "listLayersResult": {
@@ -103,22 +109,22 @@
       "type": "object", "additionalProperties": false,
       "required": ["id", "parent_id", "canvas_id", "name", "depth", "drawing_order", "kind", "visible", "opacity", "blend_mode", "folder", "children_count"],
       "properties": {
-        "id": { "type": "string" }, "parent_id": { "type": ["string", "null"] }, "canvas_id": { "type": "string" }, "name": { "type": ["string", "null"] },
-        "depth": { "type": "integer", "minimum": 0 }, "drawing_order": { "type": "integer", "minimum": 0 },
+        "id": { "type": "string", "description": "Decimal SQLite ID; Rust validates the source integer is within JavaScript safe-integer range before stringifying." }, "parent_id": { "type": ["string", "null"] }, "canvas_id": { "type": "string", "description": "Decimal SQLite ID; Rust validates the source integer is within JavaScript safe-integer range before stringifying." }, "name": { "type": ["string", "null"] },
+        "depth": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }, "drawing_order": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" },
         "kind": { "$ref": "#/$defs/layerKind" }, "visible": { "type": "boolean" }, "opacity": { "$ref": "#/$defs/opacity" },
-        "blend_mode": { "$ref": "#/$defs/blendMode" }, "folder": { "type": "boolean" }, "children_count": { "type": "integer", "minimum": 0 }
+        "blend_mode": { "$ref": "#/$defs/blendMode" }, "folder": { "type": "boolean" }, "children_count": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }
       }
     },
-    "layerKind": { "type": "object", "additionalProperties": false, "required": ["raw", "classification"], "properties": { "raw": { "type": "integer" }, "classification": { "type": "string" } } },
-    "opacity": { "type": "object", "additionalProperties": false, "required": ["raw", "normalized"], "properties": { "raw": { "type": "integer" }, "normalized": { "type": "number" } } },
-    "blendMode": { "type": "object", "additionalProperties": false, "required": ["raw", "name"], "properties": { "raw": { "type": "integer" }, "name": { "type": ["string", "null"] } } },
+    "layerKind": { "type": "object", "additionalProperties": false, "required": ["raw", "classification"], "properties": { "raw": { "$ref": "#/$defs/jsonSafeInteger" }, "classification": { "type": "string" } } },
+    "opacity": { "type": "object", "additionalProperties": false, "required": ["raw", "normalized"], "properties": { "raw": { "$ref": "#/$defs/jsonSafeInteger" }, "normalized": { "type": "number" } } },
+    "blendMode": { "type": "object", "additionalProperties": false, "required": ["raw", "name"], "properties": { "raw": { "$ref": "#/$defs/jsonSafeInteger" }, "name": { "type": ["string", "null"] } } },
     "thumbnailAvailableResult": {
       "type": "object", "additionalProperties": false,
       "required": ["operation", "available", "source", "cache_key", "mime_type", "bytes", "width", "height", "data_base64"],
       "properties": {
         "operation": { "const": "get_thumbnail" }, "available": { "const": true }, "source": { "const": "saved_canvas_preview" },
         "cache_key": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "mime_type": { "const": "image/png" },
-        "bytes": { "type": "integer", "minimum": 0 }, "width": { "type": "integer", "minimum": 0 }, "height": { "type": "integer", "minimum": 0 },
+        "bytes": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }, "width": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" }, "height": { "$ref": "#/$defs/jsonSafeNonNegativeInteger" },
         "data_base64": { "type": "string", "contentEncoding": "base64", "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$" }
       }
     },

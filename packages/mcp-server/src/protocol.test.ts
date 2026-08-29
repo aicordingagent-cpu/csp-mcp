@@ -6,6 +6,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import {
   createRequest,
   isCliRequest,
+  MAX_JSON_SAFE_INTEGER,
   MAX_CURSOR_BYTES,
   MAX_CURSOR_CODE_POINTS,
   MAX_PATH_BYTES,
@@ -281,6 +282,140 @@ test("成功 result の operation・必須 field・追加 field を fail-closed 
   const additional = structuredClone(inspect);
   Object.assign(additional.result, { unexpected: true });
   assert.throws(() => parseCliResponse(Buffer.from(JSON.stringify(additional))), /invalid response contract/);
+});
+
+test("公開 response の整数は Rust・Schema・TypeScript で JavaScript safe integer 範囲に一致する", async () => {
+  const schema = JSON.parse(
+    await readFile(new URL("../../../contracts/csp-document-cli.schema.json", import.meta.url), "utf8"),
+  ) as object;
+  const validate = new Ajv2020({ strict: false }).compile(schema);
+  const signedMaximum = MAX_JSON_SAFE_INTEGER;
+  const base = {
+    schema_version: "1.0",
+    ok: true,
+    result: {
+      operation: "inspect",
+      format: "clip",
+      file_size_bytes: signedMaximum,
+      container_format_version: signedMaximum,
+      external_chunk_count: signedMaximum,
+      database_payload_bytes: signedMaximum,
+    },
+  };
+  const cases = [
+    { name: "2^53-1", response: base, accepted: true },
+    {
+      name: "2^53",
+      response: {
+        ...base,
+        result: { ...base.result, container_format_version: MAX_JSON_SAFE_INTEGER + 1 },
+      },
+      accepted: false,
+    },
+    {
+      name: "negative raw lower boundary",
+      response: {
+        schema_version: "1.0",
+        ok: true,
+        result: {
+          operation: "list_layers",
+          items: [{
+            id: "1",
+            parent_id: null,
+            canvas_id: "1",
+            name: null,
+            depth: 0,
+            drawing_order: 0,
+            kind: { raw: -signedMaximum, classification: "synthetic" },
+            visible: true,
+            opacity: { raw: signedMaximum, normalized: 1 },
+            blend_mode: { raw: signedMaximum, name: null },
+            folder: false,
+            children_count: 0,
+          }],
+          next_cursor: null,
+        },
+      },
+      accepted: true,
+    },
+    {
+      name: "negative raw below lower boundary",
+      response: {
+        schema_version: "1.0",
+        ok: true,
+        result: {
+          operation: "list_layers",
+          items: [{
+            id: "1",
+            parent_id: null,
+            canvas_id: "1",
+            name: null,
+            depth: 0,
+            drawing_order: 0,
+            kind: { raw: -(signedMaximum + 1), classification: "synthetic" },
+            visible: true,
+            opacity: { raw: 0, normalized: 0 },
+            blend_mode: { raw: 0, name: null },
+            folder: false,
+            children_count: 0,
+          }],
+          next_cursor: null,
+        },
+      },
+      accepted: false,
+    },
+    {
+      name: "thumbnail dimensions at upper boundary",
+      response: {
+        schema_version: "1.0",
+        ok: true,
+        result: {
+          operation: "get_thumbnail",
+          available: true,
+          source: "saved_canvas_preview",
+          cache_key: "0".repeat(64),
+          mime_type: "image/png",
+          bytes: 8,
+          width: signedMaximum,
+          height: signedMaximum,
+          data_base64: "iVBORw0KGgo=",
+        },
+      },
+      accepted: true,
+    },
+    {
+      name: "thumbnail dimensions at 2^53",
+      response: {
+        schema_version: "1.0",
+        ok: true,
+        result: {
+          operation: "get_thumbnail",
+          available: true,
+          source: "saved_canvas_preview",
+          cache_key: "0".repeat(64),
+          mime_type: "image/png",
+          bytes: 8,
+          width: MAX_JSON_SAFE_INTEGER + 1,
+          height: 1,
+          data_base64: "iVBORw0KGgo=",
+        },
+      },
+      accepted: false,
+    },
+  ] as const;
+
+  for (const testCase of cases) {
+    assert.equal(Boolean(validate(testCase.response)), testCase.accepted, `Ajv ${testCase.name}`);
+    if (testCase.accepted) {
+      assert.doesNotThrow(() => parseCliResponse(Buffer.from(JSON.stringify(testCase.response))), `TypeScript ${testCase.name}`);
+    } else {
+      assert.throws(
+        () => parseCliResponse(Buffer.from(JSON.stringify(testCase.response))),
+        /invalid response contract/,
+        `TypeScript ${testCase.name}`,
+      );
+    }
+  }
 });
 
 test("thumbnail成功payloadはbytes長とcanonical base64を厳密に一致させる", () => {
