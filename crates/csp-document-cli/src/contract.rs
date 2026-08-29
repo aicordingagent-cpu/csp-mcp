@@ -1,5 +1,5 @@
 use crate::error::CspError;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 
 pub const SCHEMA_VERSION: &str = "1.0";
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -34,10 +34,24 @@ pub struct CliRequest {
     pub operation: Operation,
     pub path: String,
     pub allowed_roots: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     pub cache_dir: Option<String>,
     pub limits: RequestLimits,
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     pub cursor: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_non_null")]
     pub limit: Option<usize>,
+}
+
+/// optional field の null は schema 上許可しない。未指定だけを None として扱う。
+fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = Option::<T>::deserialize(deserializer)?
+        .ok_or_else(|| de::Error::custom("null is not permitted"))?;
+    Ok(Some(value))
 }
 
 impl CliRequest {
@@ -80,7 +94,12 @@ impl CliRequest {
         }
 
         match self.operation {
-            Operation::ListLayers => Ok(()),
+            Operation::ListLayers => {
+                if self.cache_dir.is_some() {
+                    return Err(CspError::invalid_request());
+                }
+                Ok(())
+            }
             Operation::GetThumbnail => {
                 if self
                     .cache_dir
@@ -95,7 +114,7 @@ impl CliRequest {
                 Ok(())
             }
             Operation::Inspect => {
-                if self.cursor.is_some() || self.limit.is_some() {
+                if self.cache_dir.is_some() || self.cursor.is_some() || self.limit.is_some() {
                     return Err(CspError::invalid_request());
                 }
                 Ok(())

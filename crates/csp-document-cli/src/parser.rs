@@ -200,26 +200,24 @@ fn flatten_layers_page(
     limit: usize,
 ) -> Result<(Vec<LayerItem>, Option<String>), CspError> {
     let offset = cursor.map_or(Ok(0), parse_cursor)?;
-    let roots = document
-        .canvases()
-        .iter()
-        .map(|canvas| {
+    walk_preorder_page(
+        offset,
+        limit,
+        |canvas_index| {
+            let Some(canvas) = document.canvases().get(canvas_index) else {
+                return Ok(None);
+            };
             let tree = document
                 .layer_tree(canvas.id())
                 .ok_or_else(CspError::parser_validation_failed)?;
-            Ok(TraversalNode {
+            Ok(Some(TraversalNode {
                 canvas_id: canvas.id(),
                 layer_id: tree.root_layer_id(),
                 parent_id: None,
                 depth: 0,
-            })
-        })
-        .collect::<Result<Vec<_>, CspError>>()?;
-
-    walk_preorder_page(
-        roots,
-        offset,
-        limit,
+            }))
+        },
+        |canvas_index| canvas_index < document.canvases().len(),
         |node, drawing_order| {
             let tree = document
                 .layer_tree(node.canvas_id)
@@ -282,6 +280,9 @@ struct TraversalNode {
 #[derive(Clone, Copy)]
 enum TraversalWork {
     Node(TraversalNode),
+    NextRoot {
+        canvas_index: usize,
+    },
     NextChild {
         parent: TraversalNode,
         child_index: usize,
@@ -290,26 +291,49 @@ enum TraversalWork {
 
 /// stack による preorder 走査。ページ末尾の次の 1 件だけを確認して next_cursor を確定する。
 fn walk_preorder_page<T>(
-    roots: Vec<TraversalNode>,
     offset: usize,
     limit: usize,
+    mut root_at: impl FnMut(usize) -> Result<Option<TraversalNode>, CspError>,
+    mut has_root_at: impl FnMut(usize) -> bool,
     mut visit: impl FnMut(&TraversalNode, u64) -> Result<T, CspError>,
     mut child_at: impl FnMut(&TraversalNode, usize) -> Result<Option<i64>, CspError>,
 ) -> Result<(Vec<T>, Option<String>), CspError> {
     if limit == 0 {
         return Err(CspError::invalid_request());
     }
-    let mut stack = roots
-        .into_iter()
-        .rev()
-        .map(TraversalWork::Node)
-        .collect::<Vec<_>>();
+    let mut stack = vec![TraversalWork::NextRoot { canvas_index: 0 }];
     let mut visited = 0_usize;
     let mut items = Vec::with_capacity(limit);
 
     while let Some(work) = stack.pop() {
+        // page を満たしたら、次の1件だけを確認する。root一覧や全canvasのtreeは確保しない。
+        if visited >= offset && items.len() == limit {
+            let has_next = match work {
+                TraversalWork::Node(_) => true,
+                TraversalWork::NextRoot { canvas_index } => has_root_at(canvas_index),
+                TraversalWork::NextChild { parent, child_index } => child_at(&parent, child_index)?.is_some(),
+            };
+            if has_next {
+                let next_offset = offset
+                    .checked_add(items.len())
+                    .ok_or_else(CspError::layer_limit_exceeded)?;
+                return Ok((items, Some(format!("offset:{next_offset}"))));
+            }
+            continue;
+        }
         let node = match work {
             TraversalWork::Node(node) => node,
+            TraversalWork::NextRoot { canvas_index } => {
+                let Some(root) = root_at(canvas_index)? else {
+                    continue;
+                };
+                let next_index = canvas_index
+                    .checked_add(1)
+                    .ok_or_else(CspError::layer_limit_exceeded)?;
+                stack.push(TraversalWork::NextRoot { canvas_index: next_index });
+                stack.push(TraversalWork::Node(root));
+                continue;
+            }
             TraversalWork::NextChild {
                 parent,
                 child_index,
@@ -339,12 +363,6 @@ fn walk_preorder_page<T>(
         };
         if visited >= MAX_LAYER_VISITS {
             return Err(CspError::layer_limit_exceeded());
-        }
-        if visited >= offset && items.len() == limit {
-            let next_offset = offset
-                .checked_add(items.len())
-                .ok_or_else(CspError::layer_limit_exceeded)?;
-            return Ok((items, Some(format!("offset:{next_offset}"))));
         }
         let drawing_order = u64::try_from(visited).map_err(|_| CspError::layer_limit_exceeded())?;
         let first_child = child_at(&node, 0)?;
@@ -416,9 +434,17 @@ mod tests {
     fn layer_page_stops_after_one_lookahead_without_materializing_a_deep_tree() {
         let total = 10_000_i64;
         let (page, next) = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
             0,
             1,
+            |canvas_index| {
+                Ok((canvas_index == 0).then_some(TraversalNode {
+                    canvas_id: 1,
+                    layer_id: 0,
+                    parent_id: None,
+                    depth: 0,
+                }))
+            },
+            |canvas_index| canvas_index == 0,
             |node, _| Ok(node.layer_id),
             |node, child_index| Ok((child_index == 0 && node.layer_id + 1 < total).then_some(node.layer_id + 1)),
         )
@@ -432,9 +458,17 @@ mod tests {
     fn generated_deep_tree_is_rejected_without_recursive_stack_growth() {
         let total = i64::from(MAX_LAYER_DEPTH) + 2;
         let error = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
             0,
             500,
+            |canvas_index| {
+                Ok((canvas_index == 0).then_some(TraversalNode {
+                    canvas_id: 1,
+                    layer_id: 0,
+                    parent_id: None,
+                    depth: 0,
+                }))
+            },
+            |canvas_index| canvas_index == 0,
             |node, _| Ok(node.layer_id),
             |node, child_index| Ok((child_index == 0 && node.layer_id + 1 < total).then_some(node.layer_id + 1)),
         )
@@ -445,9 +479,17 @@ mod tests {
     #[test]
     fn generated_wide_tree_is_rejected_at_the_layer_visit_limit() {
         let error = walk_preorder_page(
-            vec![TraversalNode { canvas_id: 1, layer_id: 0, parent_id: None, depth: 0 }],
             MAX_LAYER_VISITS,
             1,
+            |canvas_index| {
+                Ok((canvas_index == 0).then_some(TraversalNode {
+                    canvas_id: 1,
+                    layer_id: 0,
+                    parent_id: None,
+                    depth: 0,
+                }))
+            },
+            |canvas_index| canvas_index == 0,
             |node, _| Ok(node.layer_id),
             |node, child_index| {
                 let maximum = usize::try_from(MAX_LAYER_VISITS).expect("limit fits usize");
@@ -457,6 +499,40 @@ mod tests {
         )
         .expect_err("wide tree must be bounded");
         assert_eq!(error.code, "LAYER_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn limit_one_does_not_materialize_or_read_all_canvas_roots() {
+        use std::{cell::Cell, rc::Rc};
+
+        let root_reads = Rc::new(Cell::new(0_usize));
+        let root_reads_for_closure = Rc::clone(&root_reads);
+        let all_canvases = 100_000_usize;
+        let (page, next) = walk_preorder_page(
+            0,
+            1,
+            move |canvas_index| {
+                root_reads_for_closure.set(root_reads_for_closure.get() + 1);
+                Ok((canvas_index < all_canvases).then_some(TraversalNode {
+                    canvas_id: i64::try_from(canvas_index).expect("canvas index fits i64"),
+                    layer_id: 0,
+                    parent_id: None,
+                    depth: 0,
+                }))
+            },
+            move |canvas_index| canvas_index < all_canvases,
+            |node, _| Ok(node.canvas_id),
+            |_node, _child_index| Ok(None),
+        )
+        .expect("first page");
+
+        assert_eq!(page, vec![0]);
+        assert_eq!(next.as_deref(), Some("offset:1"));
+        assert_eq!(
+            root_reads.get(),
+            1,
+            "limit=1 must not resolve layer trees for every canvas root"
+        );
     }
 
     #[test]

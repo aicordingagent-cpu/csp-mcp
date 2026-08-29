@@ -112,6 +112,13 @@ mod descriptors {
             Self::from_fd(fd)
         }
 
+        /// 同じ固定 directory をもう一度 capability として開く。pathname は再評価しない。
+        fn duplicate(&self) -> Result<Self, CspError> {
+            let fd = openat(&self.fd, OsStr::new("."), directory_flags(), Mode::empty())
+                .map_err(|_| CspError::invalid_cache_directory())?;
+            Self::from_fd(fd)
+        }
+
         fn create_or_open_child(&self, name: &OsStr) -> Result<Self, CspError> {
             match openat(&self.fd, name, directory_flags(), Mode::empty()) {
                 Ok(fd) => Self::from_fd(fd),
@@ -131,7 +138,8 @@ mod descriptors {
 
     #[derive(Debug)]
     pub(super) struct CacheCapability {
-        root_path: PathBuf,
+        existing_ancestor: DirectoryCapability,
+        missing_components: Vec<OsString>,
         document_parent: DirectoryIdentity,
     }
 
@@ -156,7 +164,8 @@ mod descriptors {
             after_thumbnail_directory_open: impl FnOnce(),
         ) -> Result<String, CspError> {
             // cache root / thumbnails は preview の検証後、保存直前まで作らない。
-            let root = open_or_create_cache_directory(&self.root_path, self.document_parent)
+            let root = self
+                .open_or_create_root()
                 .map_err(|_| CspError::cache_write_failed())?;
             let thumbnails = root
                 .create_or_open_child(OsStr::new("thumbnails"))
@@ -186,6 +195,24 @@ mod descriptors {
                 }
                 Err(_) => Err(CspError::cache_write_failed()),
             }
+        }
+
+        /// 検証時に固定した既存ancestor FDからだけ不足componentを辿る。
+        fn open_or_create_root(&self) -> Result<DirectoryCapability, CspError> {
+            let mut current = self.existing_ancestor.duplicate()?;
+            for component in &self.missing_components {
+                if current.identity == self.document_parent {
+                    return Err(CspError::adjacent_cache_directory());
+                }
+                current = current.create_or_open_child(component)?;
+                if current.identity == self.document_parent {
+                    return Err(CspError::adjacent_cache_directory());
+                }
+            }
+            if current.identity == self.document_parent {
+                return Err(CspError::adjacent_cache_directory());
+            }
+            Ok(current)
         }
     }
 
@@ -318,7 +345,7 @@ mod descriptors {
         // 存在する祖先だけを canonicalize し、未存在の cache 子は後段で capability 経由作成する。
         // これにより macOS のシステム入口 symlink を正規化しても、
         // 原本隣接かどうかの判定より先に cache ディレクトリを作らない。
-        let cache_root = canonicalize_existing_ancestor(Path::new(raw_cache_root))?;
+        let (existing_ancestor, missing_components, cache_root) = open_existing_cache_ancestor(Path::new(raw_cache_root))?;
         let components = absolute_components(&cache_root)?;
         if components.is_empty() {
             return Err(CspError::invalid_cache_directory());
@@ -327,34 +354,16 @@ mod descriptors {
             return Err(CspError::adjacent_cache_directory());
         }
         Ok(CacheCapability {
-            root_path: cache_root,
+            existing_ancestor,
+            missing_components,
             document_parent,
         })
     }
 
-    /// 保存直前だけ作成する。各 component は固定済み親 FD から no-follow で開く。
-    fn open_or_create_cache_directory(
-        cache_root: &Path,
-        document_parent: DirectoryIdentity,
-    ) -> Result<DirectoryCapability, CspError> {
-        let components = absolute_components(cache_root)?;
-        let root_fd = open("/", directory_flags(), Mode::empty())
-            .map_err(|_| CspError::invalid_cache_directory())?;
-        let mut current = DirectoryCapability::from_fd(root_fd)?;
-        for component in components {
-            // 先に親 directory capability を照合するため、原本隣接の未存在子を作らない。
-            if current.identity == document_parent {
-                return Err(CspError::adjacent_cache_directory());
-            }
-            current = current.create_or_open_child(&component)?;
-            if current.identity == document_parent {
-                return Err(CspError::adjacent_cache_directory());
-            }
-        }
-        Ok(current)
-    }
-
-    fn canonicalize_existing_ancestor(raw: &Path) -> Result<PathBuf, CspError> {
+    /// 検証時に nearest existing ancestor を no-follow FD で固定する。
+    fn open_existing_cache_ancestor(
+        raw: &Path,
+    ) -> Result<(DirectoryCapability, Vec<OsString>, PathBuf), CspError> {
         if !raw.is_absolute() {
             return Err(CspError::invalid_cache_directory());
         }
@@ -363,12 +372,21 @@ mod descriptors {
         loop {
             match fs::symlink_metadata(&candidate) {
                 Ok(_) => {
-                    let mut canonical = fs::canonicalize(&candidate)
+                    let canonical = fs::canonicalize(&candidate)
                         .map_err(|_| CspError::invalid_cache_directory())?;
-                    for component in missing.iter().rev() {
-                        canonical.push(component);
+                    if !fs::metadata(&canonical)
+                        .map_err(|_| CspError::invalid_cache_directory())?
+                        .is_dir()
+                    {
+                        return Err(CspError::invalid_cache_directory());
                     }
-                    return Ok(canonical);
+                    let existing_ancestor = open_absolute_cache_directory(&canonical)?;
+                    let missing_components = missing.into_iter().rev().collect::<Vec<_>>();
+                    let mut cache_root = canonical;
+                    for component in &missing_components {
+                        cache_root.push(component);
+                    }
+                    return Ok((existing_ancestor, missing_components, cache_root));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     let name = candidate
@@ -383,6 +401,17 @@ mod descriptors {
                 Err(_) => return Err(CspError::invalid_cache_directory()),
             }
         }
+    }
+
+    /// canonical path を検証時だけ no-follow capability に変換する。
+    fn open_absolute_cache_directory(path: &Path) -> Result<DirectoryCapability, CspError> {
+        let root_fd = open("/", directory_flags(), Mode::empty())
+            .map_err(|_| CspError::invalid_cache_directory())?;
+        let mut current = DirectoryCapability::from_fd(root_fd)?;
+        for component in absolute_components(path)? {
+            current = current.open_existing_child(&component)?;
+        }
+        Ok(current)
     }
 
     fn ensure_cached_thumbnail(
@@ -466,7 +495,8 @@ mod descriptors {
                 operation,
                 path: document.to_string_lossy().into_owned(),
                 allowed_roots: vec![allowed.to_string_lossy().into_owned()],
-                cache_dir: Some(cache.to_string_lossy().into_owned()),
+                cache_dir: (operation == Operation::GetThumbnail)
+                    .then(|| cache.to_string_lossy().into_owned()),
                 limits: RequestLimits { max_file_bytes: 1_048_576, timeout_ms: 1_000, max_output_bytes: 1_048_576 },
                 cursor: None,
                 limit: None,
@@ -509,27 +539,32 @@ mod descriptors {
         }
 
         #[test]
-        fn cache_path_replacement_before_delayed_open_fails_closed() {
-            let base = temporary_directory("cache-race");
+        fn cache_root_ordinary_directory_replacement_uses_fixed_ancestor_capability() {
+            let base = temporary_directory("cache-root-race");
             let allowed = base.join("allowed");
-            let cache = base.join("cache");
-            let replacement = base.join("replacement");
+            let cache_parent = base.join("cache-parent");
+            let cache = cache_parent.join("cache");
             fs::create_dir_all(&allowed).expect("allowed");
-            fs::create_dir_all(&cache).expect("cache");
-            fs::create_dir_all(&replacement).expect("replacement");
+            fs::create_dir_all(&cache_parent).expect("cache parent");
             let document = allowed.join("test.clip");
             fs::write(&document, b"CSFCHUNKfixture").expect("document");
             let input = validate_input_unix(&request(Operation::GetThumbnail, &document, &allowed, &cache))
                 .expect("validated input");
-            let held_cache = base.join("cache-held");
-            fs::rename(&cache, &held_cache).expect("move cache after validation");
-            symlink(&replacement, &cache).expect("replace cache pathname with symlink");
-            let error = input
-                .store_thumbnail(b"synthetic-preview")
-                .expect_err("delayed open must reject replacement symlink");
-            assert_eq!(error.code, "CACHE_WRITE_FAILED");
-            assert!(!held_cache.join("thumbnails").exists());
-            assert!(!replacement.join("thumbnails").exists());
+            let held_parent = base.join("cache-parent-held");
+            fs::rename(&cache_parent, &held_parent).expect("move cache parent after validation");
+            fs::create_dir_all(&cache_parent).expect("replace cache parent pathname with an ordinary directory");
+            let bytes = b"synthetic-preview";
+            let cache_key = input
+                .store_thumbnail(bytes)
+                .expect("fixed ancestor capability must use the original cache directory");
+            assert_eq!(
+                fs::read(held_parent.join("cache/thumbnails").join(format!("{cache_key}.png"))).expect("held cache output"),
+                bytes,
+            );
+            assert!(
+                !cache.join("thumbnails").join(format!("{cache_key}.png")).exists(),
+                "ordinary replacement directory must not receive the cache write"
+            );
         }
 
         #[test]

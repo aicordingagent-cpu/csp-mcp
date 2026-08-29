@@ -96,7 +96,7 @@ test("実 OS pipe で stdin を早期 close しても EPIPE 後に次のCLI呼�
 
   await assert.rejects(
     invokeCli(
-      { ...request, path: "x".repeat(120 * 1024) },
+      request,
       { ...config, cliPath: earlyCloseCli, timeoutMs: 2_000 },
       undefined,
       { beforeStdinWrite: waitForClosedStdin },

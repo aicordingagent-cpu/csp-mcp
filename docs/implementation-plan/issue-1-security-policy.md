@@ -18,7 +18,7 @@ Rust CLI は request ごとに次を順に確認する。
 
 原本を開く経路は検査済み read-only file descriptor の複製だけであり、Rust parser の `write` feature は Cargo の dependency 設定で有効化しない。サムネイル tool が成功したときだけ、既に保存されている `CanvasPreview` PNG を SHA-256 名の cache へ抽出する。
 
-cache root は設定値で明示し、検証時は nearest existing ancestor の canonical path で原本親配下を拒否するだけに留める。preview が検証され保存される直前まで cache root も directory capability も作成しない。保存時は固定した directory capability を一成分ずつ `O_NOFOLLOW` で辿り、原本文書の親 capability を検出した時点で拒否するため、原本隣接の未存在 cache directory は作成しない。cache 内では content address 名を `create_new` し、既存ファイルは symlink 非追従と hash 一致を確認する。Node.js 標準 API には固定した parent directory FD に対する `openat` 相当がないため、TypeScript は cache を pathname で再 open しない。代わりに Rust CLI が検証済み文書 FD から得た preview bytes を上限付き canonical base64 で直接返し、TypeScript は PNG magic と content address を照合して MCP image に変換する。cache の絶対 path や resource path は response に含めない。原本の隣接先、利用者指定の任意相対パス、文書内パスへは出力しない。
+cache root は設定値で明示し、検証時は nearest existing ancestor の canonical path で原本親配下を拒否する。既存 ancestor はこの時点で `O_NOFOLLOW` の directory capability として固定するが、未存在の cache root 自体は preview が検証され保存される直前まで作成しない。保存時は保持した固定 capability からだけ不足成分を一つずつ `mkdirat`/`openat` 相当で辿り、pathname を再探索しない。原本文書の親 capability を検出した時点で拒否するため、原本隣接の未存在 cache directory は作成しない。cache 内では content address 名を `create_new` し、既存ファイルは symlink 非追従と hash 一致を確認する。Node.js 標準 API には固定した parent directory FD に対する `openat` 相当がないため、TypeScript は cache を pathname で再 open しない。代わりに Rust CLI が検証済み文書 FD から得た preview bytes を上限付き canonical base64 で直接返し、TypeScript は PNG magic と content address を照合して MCP image に変換する。cache の絶対 path や resource path は response に含めない。原本の隣接先、利用者指定の任意相対パス、文書内パスへは出力しない。
 
 ## 依存境界
 

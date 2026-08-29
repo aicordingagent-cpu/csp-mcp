@@ -117,6 +117,47 @@ export function createRequest(
   return request;
 }
 
+/**
+ * stdin 境界でも operation 別の closed request schema を守る。
+ * Rust 側の最終検証の前に、意図しない operation 固有 field を子プロセスへ渡さない。
+ */
+export function isCliRequest(value: unknown): value is CliRequest {
+  if (!isRecord(value) || !hasRequestCommonFields(value)) return false;
+  switch (value.operation) {
+    case "inspect":
+      return hasExactKeys(value, ["schema_version", "operation", "path", "allowed_roots", "limits"]);
+    case "list_layers":
+      return (
+        hasOnlyKeys(value, ["schema_version", "operation", "path", "allowed_roots", "limits", "cursor", "limit"]) &&
+        (value.cursor === undefined || (typeof value.cursor === "string" && value.cursor.length > 0 && value.cursor.length <= 256)) &&
+        (value.limit === undefined || isIntegerInRange(value.limit, 1, 500))
+      );
+    case "get_thumbnail":
+      return (
+        hasExactKeys(value, ["schema_version", "operation", "path", "allowed_roots", "cache_dir", "limits"]) &&
+        typeof value.cache_dir === "string" && value.cache_dir.length > 0
+      );
+    default:
+      return false;
+  }
+}
+
+function hasRequestCommonFields(value: Record<string, unknown>): boolean {
+  return (
+    ["schema_version", "operation", "path", "allowed_roots", "limits"].every((key) => Object.hasOwn(value, key)) &&
+    value.schema_version === SCHEMA_VERSION &&
+    (value.operation === "inspect" || value.operation === "list_layers" || value.operation === "get_thumbnail") &&
+    typeof value.path === "string" && value.path.length > 0 && value.path.length <= 4096 &&
+    Array.isArray(value.allowed_roots) && value.allowed_roots.length > 0 && value.allowed_roots.length <= 32 &&
+    value.allowed_roots.every((root) => typeof root === "string" && root.length > 0 && root.length <= 4096) &&
+    isRecord(value.limits) &&
+    hasExactKeys(value.limits, ["max_file_bytes", "timeout_ms", "max_output_bytes"]) &&
+    isIntegerInRange(value.limits.max_file_bytes, 1024, 8 * 1024 * 1024 * 1024) &&
+    isIntegerInRange(value.limits.timeout_ms, 10, 60_000) &&
+    isIntegerInRange(value.limits.max_output_bytes, 1024, 16 * 1024 * 1024)
+  );
+}
+
 /** CLI の成功 result は operation ごとの closed schema としてのみ受理する。 */
 export function parseCliResponse(stdout: Buffer, expectedOperation?: Operation): CliResponse {
   let value: unknown;
@@ -228,7 +269,14 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   return actual.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
+function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
 function isInteger(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value); }
+function isIntegerInRange(value: unknown, minimum: number, maximum: number): value is number {
+  return isInteger(value) && value >= minimum && value <= maximum;
+}
 function isNonNegativeInteger(value: unknown): value is number { return isInteger(value) && value >= 0; }
 function isFiniteNumber(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value); }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }

@@ -174,7 +174,8 @@ fn synthetic_request(operation: Operation) -> (CliRequest, PathBuf, PathBuf) {
         operation,
         path: document.to_string_lossy().into_owned(),
         allowed_roots: vec![allowed_root.to_string_lossy().into_owned()],
-        cache_dir: Some(cache_root.to_string_lossy().into_owned()),
+        cache_dir: (operation == Operation::GetThumbnail)
+            .then(|| cache_root.to_string_lossy().into_owned()),
         limits: RequestLimits {
             max_file_bytes: 1_048_576,
             timeout_ms: 1_000,
@@ -196,11 +197,35 @@ fn error_code(response: &CliResponse) -> Option<&'static str> {
 #[test]
 fn rust_accepts_shared_request_contract_fixtures() {
     let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for fixture in ["request-inspect.json", "request-list-layers.json"] {
+    for fixture in [
+        "request-inspect.json",
+        "request-list-layers.json",
+        "request-get-thumbnail.json",
+    ] {
         let text = fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
             .expect("fixture");
         let request: CliRequest = serde_json::from_str(&text).expect("request contract");
         request.validate_protocol().expect("valid request shape");
+    }
+}
+
+#[test]
+fn rust_rejects_shared_operation_specific_request_negative_fixtures() {
+    let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for fixture in [
+        "request-inspect-with-cache-dir-invalid.json",
+        "request-inspect-with-cursor-invalid.json",
+        "request-list-layers-with-cache-dir-invalid.json",
+        "request-get-thumbnail-with-cursor-invalid.json",
+    ] {
+        let text = fs::read_to_string(repository_root.join("contracts/fixtures").join(fixture))
+            .expect("fixture");
+        let request: CliRequest = serde_json::from_str(&text).expect("known fields deserialize");
+        assert_eq!(
+            request.validate_protocol().expect_err("operation-specific field must be rejected").code,
+            "INVALID_REQUEST",
+            "{fixture}"
+        );
     }
 }
 

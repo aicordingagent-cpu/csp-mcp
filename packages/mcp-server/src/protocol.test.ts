@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { createRequest, parseCliResponse } from "./protocol.js";
+import { createRequest, isCliRequest, parseCliResponse } from "./protocol.js";
 import type { ServerConfig } from "./config.js";
 
 const config: ServerConfig = {
@@ -14,20 +14,31 @@ const config: ServerConfig = {
   maxOutputBytes: 1_048_576,
 };
 
-test("TypeScript は共有 request fixture と schema version を扱える", async () => {
-  const fixture = await readFile(
-    new URL("../../../contracts/fixtures/request-list-layers.json", import.meta.url),
-    "utf8",
-  );
-  const request = JSON.parse(fixture) as Record<string, unknown>;
-  assert.equal(request.schema_version, "1.0");
-  assert.equal(request.operation, "list_layers");
-  assert.equal(Array.isArray(request.allowed_roots), true);
+test("TypeScript は共有 request fixture の operation 別 closed schema を扱える", async () => {
+  for (const name of [
+    "request-inspect.json",
+    "request-list-layers.json",
+    "request-get-thumbnail.json",
+  ]) {
+    const fixture = await readFile(new URL(`../../../contracts/fixtures/${name}`, import.meta.url), "utf8");
+    assert.equal(isCliRequest(JSON.parse(fixture)), true, name);
+  }
+
+  for (const name of [
+    "request-inspect-with-cache-dir-invalid.json",
+    "request-inspect-with-cursor-invalid.json",
+    "request-list-layers-with-cache-dir-invalid.json",
+    "request-get-thumbnail-with-cursor-invalid.json",
+  ]) {
+    const fixture = await readFile(new URL(`../../../contracts/fixtures/${name}`, import.meta.url), "utf8");
+    assert.equal(isCliRequest(JSON.parse(fixture)), false, name);
+  }
 
   const built = createRequest("list_layers", "__TEST_DOCUMENT__", config, { cursor: "offset:1", limit: 20 });
   assert.equal(built.schema_version, "1.0");
   assert.equal(built.cursor, "offset:1");
   assert.equal(built.limit, 20);
+  assert.equal(isCliRequest(built), true);
 });
 
 test("TypeScript は共有 response fixture を構造化 response として読む", async () => {
